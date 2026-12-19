@@ -576,3 +576,36 @@ def test_baseline_eval_notebook_contract() -> None:
 
     for forbidden in ("FastLanguageModel", "dtype=", "fp16=", "bf16="):
         assert forbidden not in full_source, f"Forbidden token in notebook: {forbidden}"
+
+
+def test_live_progress_logging(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    row = {
+        "id": "nhop_d04_00000",
+        "task": "nhop",
+        "depth": 4,
+        "prompt": "P_LIVE",
+        "ground_truth": "A1",
+        "intermediate_states": ["S0", "A1"],
+        "rg_entry": None,
+    }
+    tok = _SubtokenMockTokenizer(pad_token_id=0)
+    greedy_map = {(L, "P_LIVE"): "\\boxed{A1}" for L in (1, 3)}
+    sample_map = {(L, "P_LIVE"): ["\\boxed{A1}"] * 4 for L in (1, 3)}
+    model = _ScriptedLoopedMockModel(tok, greedy_map, sample_map, initial_loops=3)
+
+    cfg = EvalConfig(
+        run_id="live_log_test",
+        eval_loops=[1, 3],
+        pass_k=4,
+        batch_size=4,
+        runs_root=str(tmp_path),
+    )
+    run_baseline_eval(model, tok, cfg, rows=[row], print_summary=False, verbose=True)
+    out = capsys.readouterr().out
+    assert "[eval_runner] run_id=live_log_test" in out
+    assert "has_chat_template=False" in out
+    assert "[1/2] L=1 d= 4" in out
+    assert "[2/2] L=3 d= 4" in out

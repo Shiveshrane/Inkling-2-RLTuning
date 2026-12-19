@@ -685,6 +685,7 @@ def run_baseline_eval(
     use_chat_template: bool = False,
     resume: bool = False,
     print_summary: bool = True,
+    verbose: bool = True,
 ) -> dict[str, Any]:
     """Run zero-shot baseline sweep across ``config.eval_loops`` and depths.
 
@@ -732,12 +733,32 @@ def run_baseline_eval(
     if callable(eval_fn):
         eval_fn()
 
+    text_tok = get_text_tokenizer(tokenizer)
+    has_chat_template = bool(getattr(text_tok, "chat_template", None))
+    total_groups = len(cfg.eval_loops) * len(depths)
+    done_groups = 0
+    sweep_t0 = time.perf_counter()
+
+    if verbose:
+        print(
+            f"[eval_runner] run_id={cfg.run_id} | loops={list(cfg.eval_loops)} | "
+            f"depths={depths} | groups={total_groups} | "
+            f"has_chat_template={has_chat_template} | use_chat_template={use_chat_template}",
+            flush=True,
+        )
+
     try:
         for num_loops in cfg.eval_loops:
             L = int(num_loops)
             set_num_loops(model, L)
             for depth in depths:
+                done_groups += 1
                 if (L, depth) in completed_pairs:
+                    if verbose:
+                        print(
+                            f"[{done_groups}/{total_groups}] L={L} d={depth:>2} | skipped (already in metrics.jsonl)",
+                            flush=True,
+                        )
                     continue
                 metric_row, sample_records = evaluate_depth_group(
                     model,
@@ -753,6 +774,22 @@ def run_baseline_eval(
                     samples_logger.append(sample_row)
                 all_metrics.append(metric_row)
                 completed_pairs.add((L, depth))
+
+                if verbose:
+                    elapsed_min = (time.perf_counter() - sweep_t0) / 60.0
+                    print(
+                        f"[{done_groups}/{total_groups}] L={L} d={depth:>2} "
+                        f"(n={metric_row['num_problems']}) | "
+                        f"pass@1={metric_row['pass_at_1']:.1%} "
+                        f"pass@{cfg.pass_k}={metric_row['pass_at_k']:.1%} "
+                        f"boxed={metric_row['format_rate']:.1%} "
+                        f"tok={metric_row['mean_tokens']:.1f} "
+                        f"ms/prob={metric_row['latency_ms_per_problem']:.0f} "
+                        f"rwd_std={metric_row['mean_group_reward_std']:.3f} "
+                        f"vram={metric_row['peak_vram_gb']:.2f}GiB "
+                        f"({elapsed_min:.1f}m elapsed)",
+                        flush=True,
+                    )
 
             _clear_cuda_cache(torch_mod)
     finally:

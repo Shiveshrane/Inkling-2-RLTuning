@@ -36,6 +36,10 @@ def test_extract_boxed_cases() -> None:
     assert extract_boxed("Unclosed \\boxed{R4") is None
     assert extract_boxed("Empty \\boxed{   }") is None
     assert extract_boxed("Valid \\boxed{R4} then unclosed \\boxed{Z9") == "R4"
+    assert (
+        extract_boxed("Answer is \\boxed{R9}. User says put final answer inside \\boxed{}.")
+        == "R9"
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -37,7 +37,8 @@ def extract_boxed(text: str) -> str | None:
                 depth -= 1
                 if depth == 0:
                     candidate = text[brace_start + 1 : pos].strip()
-                    last_content = candidate if candidate else None
+                    if candidate:
+                        last_content = candidate
                     search_start = pos + 1
                     break
             pos += 1
