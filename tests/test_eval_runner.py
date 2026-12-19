@@ -1,0 +1,578 @@
+"""CPU-only unit tests for src/eval_runner.py and notebooks/02_baseline_eval.ipynb."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+
+from src.config import EvalConfig
+from src.eval_runner import (
+    compute_pass_at_k,
+    evaluate_sft_gate,
+    format_summary_table,
+    run_baseline_eval,
+)
+from src.model_loader import get_num_loops
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _make_tml_mock_config(num_passes: int = 3) -> SimpleNamespace:
+    text_cfg = SimpleNamespace(
+        model_type="inkling2_loop_text",
+        hidden_size=2304,
+        num_hidden_layers=24,
+        loop_config={
+            "core_start": 6,
+            "core_end": 18,
+            "num_passes": num_passes,
+            "gate_rank": 64,
+            "is_varloop": True,
+        },
+    )
+    return SimpleNamespace(
+        architectures=["Inkling2LoopForConditionalGeneration"],
+        model_type="inkling2_loop",
+        eos_token_id=2,
+        text_config=text_cfg,
+    )
+
+
+class _SubtokenMockTokenizer:
+    """Deterministic tokenizer whose exact token counts differ from word/char counts."""
+
+    def __init__(self, *, pad_token_id: int | None = None, padding_side: str = "right") -> None:
+        self.eos_token_id = 2
+        self.eos_token = "<eos>"
+        self.pad_token_id = pad_token_id
+        self.pad_token = None if pad_token_id is None else "<pad>"
+        self.padding_side = padding_side
+        self._id_to_text: dict[int, str] = {0: "<pad>", 2: "<eos>"}
+        self._text_to_id: dict[str, int] = {"<pad>": 0, "<eos>": 2}
+        self._next_id = 10
+
+    def _register(self, text: str) -> int:
+        if text not in self._text_to_id:
+            tok_id = self._next_id
+            self._next_id += 1
+            self._text_to_id[text] = tok_id
+            self._id_to_text[tok_id] = text
+        return self._text_to_id[text]
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        # Produce exactly 2 tokens per word so token count != word count != char count.
+        words = text.split()
+        if not words:
+            return []
+        ids: list[int] = []
+        for word in words:
+            ids.append(self._register(word))
+            ids.append(self._register(f"##sub:{word}"))
+        return ids
+
+    def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
+        pieces: list[str] = []
+        for tok_id in token_ids:
+            if skip_special_tokens and tok_id in (0, 2):
+                continue
+            token = self._id_to_text.get(tok_id, "")
+            if token.startswith("##sub:"):
+                continue
+            if token:
+                pieces.append(token)
+        return " ".join(pieces)
+
+    def __call__(self, texts: list[str], padding: bool = True, **kwargs: Any) -> dict[str, Any]:
+        del padding, kwargs
+        encoded = [self.encode(t, add_special_tokens=False) for t in texts]
+        max_len = max(len(seq) for seq in encoded)
+        pad_id = self.pad_token_id if self.pad_token_id is not None else self.eos_token_id
+        input_ids: list[list[int]] = []
+        attention_mask: list[list[int]] = []
+        for seq in encoded:
+            pad_len = max_len - len(seq)
+            if self.padding_side == "left":
+                input_ids.append([pad_id] * pad_len + seq)
+                attention_mask.append([0] * pad_len + [1] * len(seq))
+            else:
+                input_ids.append(seq + [pad_id] * pad_len)
+                attention_mask.append([1] * len(seq) + [0] * pad_len)
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+
+class _ScriptedLoopedMockModel:
+    """Mock looped model that records generate kwargs and returns scripted completions."""
+
+    def __init__(
+        self,
+        tokenizer: _SubtokenMockTokenizer,
+        greedy_map: dict[tuple[int, str], str],
+        sample_map: dict[tuple[int, str], list[str]],
+        *,
+        initial_loops: int = 3,
+    ) -> None:
+        self.config = _make_tml_mock_config(num_passes=initial_loops)
+        self.tokenizer = tokenizer
+        self.greedy_map = greedy_map
+        self.sample_map = sample_map
+        self.eval_called = False
+        self.generate_calls: list[dict[str, Any]] = []
+        self.observed_padding_sides: list[str] = []
+
+    def eval(self) -> None:
+        self.eval_called = True
+
+    def generate(
+        self,
+        input_ids: list[list[int]],
+        max_new_tokens: int,
+        num_return_sequences: int = 1,
+        do_sample: bool = False,
+        **kwargs: Any,
+    ) -> list[list[int]]:
+        self.observed_padding_sides.append(self.tokenizer.padding_side)
+        self.generate_calls.append(
+            {
+                "num_loops": get_num_loops(self),
+                "batch_prompts": len(input_ids),
+                "num_return_sequences": num_return_sequences,
+                "do_sample": do_sample,
+                "max_new_tokens": max_new_tokens,
+                "kwargs": dict(kwargs),
+            }
+        )
+        loops = get_num_loops(self)
+        eos_id = self.tokenizer.eos_token_id
+        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else eos_id
+
+        outputs: list[list[int]] = []
+        for prompt_ids in input_ids:
+            prompt_text = self.tokenizer.decode(prompt_ids, skip_special_tokens=True)
+            key = (loops, prompt_text)
+            if not do_sample:
+                replies = [self.greedy_map[key]]
+            else:
+                replies = self.sample_map[key][:num_return_sequences]
+            for reply in replies:
+                gen_ids = self.tokenizer.encode(reply, add_special_tokens=False)
+                # Append EOS and trailing PAD to verify trimming logic.
+                outputs.append(list(prompt_ids) + gen_ids + [eos_id, pad_id])
+        return outputs
+
+
+def _build_synthetic_dataset() -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for depth in (2, 4, 6, 8):
+        for idx in range(2):
+            gt = f"{chr(65 + depth)}{idx + 1}"
+            rows.append(
+                {
+                    "id": f"nhop_d{depth:02d}_{idx:05d}",
+                    "task": "nhop",
+                    "depth": depth,
+                    "prompt": f"PROMPT_D{depth}_{idx}",
+                    "ground_truth": gt,
+                    "intermediate_states": ["S0", gt],
+                    "rg_entry": None,
+                }
+            )
+    return rows
+
+
+def test_eval_runner_zero_gpu_imports() -> None:
+    code = (
+        "import sys\n"
+        "import src.eval_runner\n"
+        "for mod in ('torch', 'unsloth', 'trl', 'transformers'):\n"
+        "    assert mod not in sys.modules, f'Unexpected GPU import: {mod}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+
+def test_compute_pass_at_k() -> None:
+    assert compute_pass_at_k(4, 0, 1) == pytest.approx(0.0)
+    assert compute_pass_at_k(4, 2, 1) == pytest.approx(0.5)
+    assert compute_pass_at_k(4, 4, 1) == pytest.approx(1.0)
+
+    assert compute_pass_at_k(4, 0, 4) == pytest.approx(0.0)
+    assert compute_pass_at_k(4, 1, 4) == pytest.approx(1.0)
+    assert compute_pass_at_k(4, 3, 4) == pytest.approx(1.0)
+    assert compute_pass_at_k(4, 4, 4) == pytest.approx(1.0)
+
+    # Unbiased estimator for n=6, c=2, k=3: 1 - C(4,3)/C(6,3) = 1 - 4/20 = 0.8
+    assert compute_pass_at_k(6, 2, 3) == pytest.approx(1.0 - math.comb(4, 3) / math.comb(6, 3))
+
+    with pytest.raises(ValueError):
+        compute_pass_at_k(4, 0, 0)
+    with pytest.raises(ValueError):
+        compute_pass_at_k(2, 1, 4)
+    with pytest.raises(ValueError):
+        compute_pass_at_k(4, -1, 2)
+    with pytest.raises(ValueError):
+        compute_pass_at_k(4, 5, 2)
+
+
+def test_exact_tokenizer_counting_and_padding_restore(tmp_path: Path) -> None:
+    raw_tok = _SubtokenMockTokenizer(pad_token_id=None, padding_side="right")
+    processor = SimpleNamespace(tokenizer=raw_tok)
+
+    row = {
+        "id": "nhop_d04_00000",
+        "task": "nhop",
+        "depth": 4,
+        "prompt": "PROMPT_SINGLE",
+        "ground_truth": "A1",
+        "intermediate_states": ["S0", "A1"],
+        "rg_entry": None,
+    }
+    # 3 whitespace words -> exact tokenizer returns 6 tokens (2 per word)
+    reply_3_words = "Step one \\boxed{A1}"
+    assert len(reply_3_words.split()) == 3
+    assert len(raw_tok.encode(reply_3_words, add_special_tokens=False)) == 6
+
+    greedy_map = {(3, "PROMPT_SINGLE"): reply_3_words}
+    sample_map = {(3, "PROMPT_SINGLE"): [reply_3_words] * 4}
+    model = _ScriptedLoopedMockModel(raw_tok, greedy_map, sample_map, initial_loops=3)
+
+    cfg = EvalConfig(
+        run_id="tok_check",
+        eval_loops=[3],
+        pass_k=4,
+        batch_size=4,
+        runs_root=str(tmp_path),
+    )
+    result = run_baseline_eval(model, processor, cfg, rows=[row], print_summary=False)
+
+    assert raw_tok.pad_token_id == raw_tok.eos_token_id
+    assert all(side == "left" for side in model.observed_padding_sides)
+    assert raw_tok.padding_side == "right"  # restored
+
+    metric = result["metrics"][0]
+    assert metric["mean_tokens"] == pytest.approx(6.0)
+    assert metric["p90_tokens"] == pytest.approx(6.0)
+    assert metric["sample_mean_tokens"] == pytest.approx(6.0)
+    assert metric["pass_at_1"] == pytest.approx(1.0)
+    assert metric["pass_at_4"] == pytest.approx(1.0)
+    assert metric["format_rate"] == pytest.approx(1.0)
+
+
+def test_run_baseline_eval_pass1_pass4_and_jsonl_logging(tmp_path: Path) -> None:
+    rows = _build_synthetic_dataset()
+    tok = _SubtokenMockTokenizer(pad_token_id=0, padding_side="right")
+
+    greedy_map: dict[tuple[int, str], str] = {}
+    sample_map: dict[tuple[int, str], list[str]] = {}
+    for L in (1, 3, 5):
+        for row in rows:
+            p = row["prompt"]
+            gt = row["ground_truth"]
+            idx = int(row["id"].split("_")[-1])
+            if idx == 0:
+                # Greedy correct (2 words = 4 tokens); samples: 1 correct, 1 wrong boxed, 2 unboxed
+                greedy_map[(L, p)] = f"Ans \\boxed{{{gt}}}"
+                sample_map[(L, p)] = [
+                    f"Ans \\boxed{{{gt}}}",
+                    "Ans \\boxed{ZZ}",
+                    "No box here",
+                    "Still no box",
+                ]
+            else:
+                # Greedy unboxed (6 words = 12 tokens); samples: all wrong boxed (2) + unboxed (2)
+                greedy_map[(L, p)] = "I could not finish the trace"
+                sample_map[(L, p)] = [
+                    "Bad \\boxed{XX}",
+                    "Bad \\boxed{YY}",
+                    "Oops",
+                    "Nope",
+                ]
+
+    model = _ScriptedLoopedMockModel(tok, greedy_map, sample_map, initial_loops=3)
+    cfg = EvalConfig(
+        run_id="baseline_eval",
+        eval_loops=[1, 3, 5],
+        pass_k=4,
+        batch_size=4,
+        runs_root=str(tmp_path),
+    )
+
+    result = run_baseline_eval(
+        model,
+        tok,
+        cfg,
+        rows=rows,
+        samples_per_depth=2,
+        print_summary=False,
+    )
+
+    assert model.eval_called is True
+    assert get_num_loops(model) == 3  # restored
+
+    # Verify batching & transformers 5.x temperature rule
+    for call in model.generate_calls:
+        if not call["do_sample"]:
+            assert "temperature" not in call["kwargs"]
+            assert call["num_return_sequences"] == 1
+        else:
+            assert call["kwargs"]["temperature"] == pytest.approx(cfg.sample_temperature)
+            assert call["num_return_sequences"] == 4
+            assert call["batch_prompts"] * call["num_return_sequences"] <= cfg.batch_size
+
+    metrics_rows = result["metrics"]
+    assert len(metrics_rows) == 3 * 4  # 3 loop counts x 4 depths
+
+    expected_std_p0 = float(np.std([1.0, 0.1, 0.0, 0.0]))
+    expected_std_p1 = float(np.std([0.1, 0.1, 0.0, 0.0]))
+    expected_mean_std = 0.5 * (expected_std_p0 + expected_std_p1)
+    expected_p90_tok = float(np.percentile([4.0, 12.0], 90))
+
+    for m in metrics_rows:
+        assert m["pass_at_1"] == pytest.approx(0.5)
+        assert m["pass_at_k"] == pytest.approx(0.5)
+        assert m["pass_at_4"] == pytest.approx(0.5)
+        assert m["format_rate"] == pytest.approx(0.5)
+        assert m["sample_accuracy"] == pytest.approx(1.0 / 8.0)
+        assert m["sample_format_rate"] == pytest.approx(4.0 / 8.0)
+        assert m["mean_tokens"] == pytest.approx(8.0)
+        assert m["p90_tokens"] == pytest.approx(expected_p90_tok)
+        assert m["mean_group_reward_std"] == pytest.approx(expected_mean_std)
+        assert m["nonzero_variance_rate"] == pytest.approx(1.0)
+        assert m["latency_ms_per_problem"] >= 0.0
+        assert m["peak_vram_gb"] == pytest.approx(0.0)
+
+    # Verify Drive-first files on disk
+    run_dir = tmp_path / "baseline_eval"
+    assert (run_dir / "config.json").exists()
+    assert (run_dir / "metrics.jsonl").exists()
+    assert (run_dir / "samples.jsonl").exists()
+    assert (run_dir / "summary.json").exists()
+
+    disk_metrics = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    disk_samples = [
+        json.loads(line)
+        for line in (run_dir / "samples.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(disk_metrics) == 12
+    assert len(disk_samples) == 24  # 3 loops x 4 depths x 2 samples/depth
+    assert all(len(s["samples"]) == 4 for s in disk_samples)
+
+    # Format rate is 0.5 < 0.80 -> RUN_SFT
+    assert result["sft_gate"]["decision"] == "RUN_SFT"
+    assert result["sft_gate"]["needs_sft"] is True
+    assert "SFT Decision Gate" in result["summary_table"]
+
+    # Resume must skip all already-completed (L, depth) pairs without duplicating rows
+    calls_before = len(model.generate_calls)
+    resumed = run_baseline_eval(
+        model,
+        tok,
+        cfg,
+        rows=rows,
+        samples_per_depth=2,
+        resume=True,
+        print_summary=False,
+    )
+    assert len(model.generate_calls) == calls_before
+    assert len(resumed["metrics"]) == 12
+
+    # Smoke-test max_per_depth=1
+    smoke_cfg = EvalConfig(
+        run_id="baseline_eval_smoke",
+        eval_loops=[3],
+        pass_k=4,
+        batch_size=4,
+        runs_root=str(tmp_path),
+    )
+    smoke_res = run_baseline_eval(
+        model,
+        tok,
+        smoke_cfg,
+        rows=rows,
+        max_per_depth=1,
+        samples_per_depth=1,
+        print_summary=False,
+    )
+    assert all(m["num_problems"] == 1 for m in smoke_res["metrics"])
+    assert len(smoke_res["metrics"]) == 4
+
+
+def test_cuda_empty_cache_called_between_loop_sweeps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_cache_calls = 0
+    reset_calls = 0
+
+    def _empty_cache() -> None:
+        nonlocal empty_cache_calls
+        empty_cache_calls += 1
+
+    def _reset_stats() -> None:
+        nonlocal reset_calls
+        reset_calls += 1
+
+    class _NullCtx:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    fake_cuda = SimpleNamespace(
+        is_available=lambda: True,
+        manual_seed_all=lambda _seed: None,
+        synchronize=lambda: None,
+        empty_cache=_empty_cache,
+        reset_peak_memory_stats=_reset_stats,
+        max_memory_allocated=lambda: int(18.5 * (1024 ** 3)),
+    )
+    fake_torch = SimpleNamespace(
+        cuda=fake_cuda,
+        manual_seed=lambda _seed: None,
+        inference_mode=lambda: _NullCtx(),
+        nn=SimpleNamespace(Module=type("_DummyModule", (), {})),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    row = {
+        "id": "nhop_d04_00000",
+        "task": "nhop",
+        "depth": 4,
+        "prompt": "P",
+        "ground_truth": "A1",
+        "intermediate_states": ["S0", "A1"],
+        "rg_entry": None,
+    }
+    tok = _SubtokenMockTokenizer(pad_token_id=0)
+    greedy_map = {(L, "P"): "\\boxed{A1}" for L in (1, 3, 5)}
+    sample_map = {(L, "P"): ["\\boxed{A1}"] * 4 for L in (1, 3, 5)}
+    model = _ScriptedLoopedMockModel(tok, greedy_map, sample_map, initial_loops=3)
+
+    cfg = EvalConfig(
+        run_id="cuda_cache_test",
+        eval_loops=[1, 3, 5],
+        pass_k=4,
+        batch_size=4,
+        runs_root=str(tmp_path),
+    )
+    res = run_baseline_eval(model, tok, cfg, rows=[row], print_summary=False)
+
+    assert empty_cache_calls == 3  # once after each loop sweep (L=1, 3, 5)
+    assert reset_calls == 3
+    assert all(m["peak_vram_gb"] == pytest.approx(18.5) for m in res["metrics"])
+
+
+def test_sft_gate_trigger_logic() -> None:
+    def _row(loops: int, depth: int, pass4: float, fmt: float, n: int = 50) -> dict[str, Any]:
+        return {
+            "num_loops": loops,
+            "depth": depth,
+            "num_problems": n,
+            "pass_k": 4,
+            "pass_at_1": pass4 * 0.5,
+            "pass_at_k": pass4,
+            "format_rate": fmt,
+            "mean_group_reward_std": 0.35,
+            "mean_tokens": 40.0,
+            "p90_tokens": 60.0,
+            "latency_ms_per_problem": 120.0,
+            "peak_vram_gb": 22.0,
+        }
+
+    # Exact threshold boundary (0.20, 0.80) -> SKIP_SFT; non-medium depths ignored.
+    boundary_rows = [
+        _row(3, 2, 0.0, 0.0),   # ignored (d=2)
+        _row(3, 4, 0.20, 0.80),
+        _row(3, 6, 0.20, 0.80),
+        _row(3, 8, 0.20, 0.80),
+        _row(3, 12, 0.0, 0.0),  # ignored (d=12)
+    ]
+    g_skip = evaluate_sft_gate(boundary_rows)
+    assert g_skip["needs_sft"] is False
+    assert g_skip["decision"] == "SKIP_SFT"
+    assert g_skip["reference_loop"] == 3
+    assert g_skip["medium_pass_at_k"] == pytest.approx(0.20)
+    assert g_skip["medium_format_rate"] == pytest.approx(0.80)
+
+    # Low pass@4 with high format rate -> RUN_SFT
+    low_pak_rows = [_row(3, d, 0.15, 0.95) for d in (4, 6, 8)]
+    g_low_pak = evaluate_sft_gate(low_pak_rows)
+    assert g_low_pak["needs_sft"] is True
+    assert g_low_pak["decision"] == "RUN_SFT"
+    assert g_low_pak["passes_pass_at_k"] is False
+    assert g_low_pak["passes_format_rate"] is True
+
+    # High pass@4 with low format rate -> RUN_SFT
+    low_fmt_rows = [_row(3, d, 0.60, 0.70) for d in (4, 6, 8)]
+    g_low_fmt = evaluate_sft_gate(low_fmt_rows)
+    assert g_low_fmt["needs_sft"] is True
+    assert g_low_fmt["decision"] == "RUN_SFT"
+    assert g_low_fmt["passes_pass_at_k"] is True
+    assert g_low_fmt["passes_format_rate"] is False
+
+    # Table formatter includes key headers & decision
+    table = format_summary_table(low_fmt_rows, g_low_fmt)
+    assert "Pass@4" in table
+    assert "RUN_SFT" in table
+
+    # Error handling
+    with pytest.raises(ValueError, match="non-empty"):
+        evaluate_sft_gate([])
+    with pytest.raises(ValueError, match="medium_depths"):
+        evaluate_sft_gate([_row(3, 2, 0.5, 1.0), _row(3, 12, 0.1, 0.9)])
+    with pytest.raises(ValueError, match="reference_loops"):
+        evaluate_sft_gate(low_pak_rows, reference_loops=5)
+
+
+def test_baseline_eval_notebook_contract() -> None:
+    nb_path = REPO_ROOT / "notebooks" / "02_baseline_eval.ipynb"
+    assert nb_path.exists()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) == 3
+
+    cell1 = "".join(code_cells[0].get("source", []))
+    cell2 = "".join(code_cells[1].get("source", []))
+    cell3 = "".join(code_cells[2].get("source", []))
+    full_source = "\n".join([cell1, cell2, cell3])
+
+    # Cell 1: Drive mount, repo sync, data regen fallback, runs symlink, GPU stack
+    assert "drive.mount" in cell1
+    assert "git" in cell1 and "clone" in cell1 and "pull" in cell1
+    assert "src.tasks" in cell1
+    assert "symlink_to" in cell1 or "os.symlink" in cell1
+    assert "unsloth" in cell1 and "transformers==5.24.0" in cell1
+
+    # Cell 2: Baseline sweep across L=[1, 3, 5] with SMOKE_TEST=False default
+    assert "SMOKE_TEST = False" in cell2
+    assert "LOOP_COUNTS = [1, 3, 5]" in cell2
+    assert "load_model_and_tokenizer" in cell2
+    assert "run_baseline_eval" in cell2
+    assert "AUTO_SHUTDOWN = True" in cell2
+
+    # Cell 3: Guarded auto-shutdown
+    assert "if AUTO_SHUTDOWN:" in cell3
+    assert "runtime.unassign()" in cell3
+
+    for forbidden in ("FastLanguageModel", "dtype=", "fp16=", "bf16="):
+        assert forbidden not in full_source, f"Forbidden token in notebook: {forbidden}"

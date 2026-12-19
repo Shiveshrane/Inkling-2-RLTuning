@@ -1,0 +1,784 @@
+"""Zero-shot and post-RL evaluation runner for inkling-latent-rl.
+
+CPU-safe module: zero top-level imports of ``torch``, ``unsloth``, ``trl``,
+or ``transformers``. GPU libraries are lazy-imported inside helper functions.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from contextlib import nullcontext
+import gc
+import math
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+
+from src.config import EvalConfig
+from src.logging_utils import (
+    JsonlLogger,
+    atomic_write_json,
+    prepare_run_dir,
+    seed_everything,
+)
+from src.model_loader import get_num_loops, get_text_tokenizer, set_num_loops
+from src.rewards import compute_reward, count_tokens, extract_boxed, verify_answer
+from src.tasks import load_jsonl
+
+
+def _get_torch() -> Any | None:
+    """Lazily import torch if available, returning None otherwise."""
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return torch
+
+
+def _is_cuda_available(torch_mod: Any | None) -> bool:
+    if torch_mod is None:
+        return False
+    cuda = getattr(torch_mod, "cuda", None)
+    is_avail = getattr(cuda, "is_available", None)
+    if not callable(is_avail):
+        return False
+    return bool(is_avail())
+
+
+def _is_torch_module(model: Any, torch_mod: Any | None) -> bool:
+    if torch_mod is None:
+        return False
+    nn_mod = getattr(torch_mod, "nn", None)
+    module_cls = getattr(nn_mod, "Module", None)
+    if module_cls is None:
+        return False
+    return isinstance(model, module_cls)
+
+
+def _get_model_device(model: Any) -> Any | None:
+    device = getattr(model, "device", None)
+    if device is not None:
+        return device
+    params_fn = getattr(model, "parameters", None)
+    if callable(params_fn):
+        try:
+            first = next(iter(params_fn()))
+            return getattr(first, "device", None)
+        except StopIteration:
+            return None
+    return None
+
+
+def _resolve_eos_token_ids(text_tok: Any, model: Any) -> list[int]:
+    """Collect EOS token IDs from tokenizer and model generation_config/config."""
+    candidates: list[Any] = [getattr(text_tok, "eos_token_id", None)]
+    gen_cfg = getattr(model, "generation_config", None)
+    if gen_cfg is not None:
+        candidates.append(getattr(gen_cfg, "eos_token_id", None))
+    model_cfg = getattr(model, "config", None)
+    if model_cfg is not None:
+        candidates.append(getattr(model_cfg, "eos_token_id", None))
+
+    eos_ids: list[int] = []
+    for raw in candidates:
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            if raw not in eos_ids:
+                eos_ids.append(raw)
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, int) and not isinstance(item, bool) and item not in eos_ids:
+                    eos_ids.append(item)
+    return eos_ids
+
+
+def _ensure_pad_token_id(text_tok: Any, eos_ids: list[int]) -> int | None:
+    """Return pad_token_id, falling back to first EOS token ID if unset."""
+    pad_id = getattr(text_tok, "pad_token_id", None)
+    if isinstance(pad_id, int) and not isinstance(pad_id, bool):
+        return pad_id
+    if eos_ids:
+        fallback_id = eos_ids[0]
+        try:
+            text_tok.pad_token_id = fallback_id
+        except (AttributeError, TypeError):
+            pass
+        if getattr(text_tok, "pad_token", None) is None:
+            eos_tok = getattr(text_tok, "eos_token", None)
+            if eos_tok is not None:
+                try:
+                    text_tok.pad_token = eos_tok
+                except (AttributeError, TypeError):
+                    pass
+        return fallback_id
+    return None
+
+
+def _format_prompt(row: dict[str, Any], text_tok: Any, use_chat_template: bool) -> str:
+    prompt = str(row["prompt"])
+    if use_chat_template and getattr(text_tok, "chat_template", None):
+        apply_fn = getattr(text_tok, "apply_chat_template", None)
+        if callable(apply_fn):
+            return str(
+                apply_fn(
+                    [{"role": "user", "content": prompt}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            )
+    return prompt
+
+
+def _to_id_list(seq: Any) -> list[int]:
+    detach = getattr(seq, "detach", None)
+    if callable(detach):
+        seq = detach()
+    cpu = getattr(seq, "cpu", None)
+    if callable(cpu):
+        seq = cpu()
+    tolist = getattr(seq, "tolist", None)
+    if callable(tolist):
+        return [int(x) for x in tolist()]
+    return [int(x) for x in seq]
+
+
+def _trim_generated_ids(
+    token_ids: list[int],
+    eos_ids: set[int],
+    pad_token_id: int | None,
+) -> list[int]:
+    trimmed: list[int] = []
+    for tok_id in token_ids:
+        if tok_id in eos_ids:
+            break
+        trimmed.append(tok_id)
+    if pad_token_id is not None:
+        while trimmed and trimmed[-1] == pad_token_id:
+            trimmed.pop()
+    return trimmed
+
+
+def _clear_cuda_cache(torch_mod: Any | None) -> None:
+    gc.collect()
+    if _is_cuda_available(torch_mod):
+        empty_cache = getattr(torch_mod.cuda, "empty_cache", None)
+        if callable(empty_cache):
+            empty_cache()
+
+
+def compute_pass_at_k(num_samples: int, num_correct: int, k: int) -> float:
+    """Compute the unbiased pass@k estimator (Chen et al., 2021)."""
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}.")
+    if num_samples < k:
+        raise ValueError(
+            f"num_samples ({num_samples}) must be >= k ({k})."
+        )
+    if num_correct < 0 or num_correct > num_samples:
+        raise ValueError(
+            f"num_correct ({num_correct}) must be in [0, {num_samples}]."
+        )
+    if num_correct == 0:
+        return 0.0
+    if num_samples - num_correct < k:
+        return 1.0
+    return float(1.0 - math.comb(num_samples - num_correct, k) / math.comb(num_samples, k))
+
+
+def evaluate_sft_gate(
+    metrics_rows: Sequence[dict[str, Any]],
+    *,
+    medium_depths: Sequence[int] = (4, 6, 8),
+    min_pass_at_k: float = 0.20,
+    min_format_rate: float = 0.80,
+    reference_loops: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate the Phase 3 SFT cold-start decision gate on medium depths.
+
+    Skips SFT iff at the reference loop count, problem-weighted ``pass@k`` >=
+    ``min_pass_at_k`` AND ``format_rate`` >= ``min_format_rate`` across
+    ``medium_depths`` (default ``d in {4, 6, 8}``).
+    """
+    if not metrics_rows:
+        raise ValueError("metrics_rows must be non-empty to evaluate SFT gate.")
+
+    medium_set = {int(d) for d in medium_depths}
+    grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in metrics_rows:
+        depth = int(row["depth"])
+        if depth in medium_set:
+            grouped[int(row["num_loops"])].append(row)
+
+    if not grouped:
+        raise ValueError(
+            f"No metric rows matched medium_depths={sorted(medium_set)}."
+        )
+
+    per_loop: dict[str, dict[str, Any]] = {}
+    for loops in sorted(grouped):
+        subset = grouped[loops]
+        total_n = sum(int(r.get("num_problems", 1)) for r in subset)
+        if total_n <= 0:
+            raise ValueError(f"Non-positive problem count for num_loops={loops}.")
+
+        def _wavg(key: str) -> float:
+            return float(
+                sum(float(r.get(key, 0.0)) * int(r.get("num_problems", 1)) for r in subset)
+                / total_n
+            )
+
+        pass_at_k = _wavg("pass_at_k")
+        format_rate = _wavg("format_rate")
+        pass_at_1 = _wavg("pass_at_1")
+        reward_std = _wavg("mean_group_reward_std")
+
+        passes_pak = pass_at_k >= min_pass_at_k
+        passes_fmt = format_rate >= min_format_rate
+        needs_sft = not (passes_pak and passes_fmt)
+
+        per_loop[str(loops)] = {
+            "num_loops": loops,
+            "num_problems": total_n,
+            "medium_pass_at_1": pass_at_1,
+            "medium_pass_at_k": pass_at_k,
+            "medium_format_rate": format_rate,
+            "medium_reward_std": reward_std,
+            "passes_pass_at_k": passes_pak,
+            "passes_format_rate": passes_fmt,
+            "needs_sft": needs_sft,
+        }
+
+    available_loops = sorted(grouped.keys())
+    if reference_loops is not None:
+        if reference_loops not in grouped:
+            raise ValueError(
+                f"reference_loops={reference_loops} not present in metrics "
+                f"(available: {available_loops})."
+            )
+        ref_loop = int(reference_loops)
+    elif 3 in grouped:
+        ref_loop = 3
+    else:
+        ref_loop = max(available_loops)
+
+    ref_stats = per_loop[str(ref_loop)]
+    passes_pak = bool(ref_stats["passes_pass_at_k"])
+    passes_fmt = bool(ref_stats["passes_format_rate"])
+    needs_sft = bool(ref_stats["needs_sft"])
+    decision = "RUN_SFT" if needs_sft else "SKIP_SFT"
+
+    if not needs_sft:
+        reason = (
+            f"At L={ref_loop}, medium-depth pass@k={ref_stats['medium_pass_at_k']:.1%} "
+            f">= {min_pass_at_k:.0%} and format_rate={ref_stats['medium_format_rate']:.1%} "
+            f">= {min_format_rate:.0%}."
+        )
+    else:
+        reasons: list[str] = []
+        if not passes_pak:
+            reasons.append(
+                f"pass@k={ref_stats['medium_pass_at_k']:.1%} < {min_pass_at_k:.0%}"
+            )
+        if not passes_fmt:
+            reasons.append(
+                f"format_rate={ref_stats['medium_format_rate']:.1%} < {min_format_rate:.0%}"
+            )
+        reason = f"At L={ref_loop}, medium-depth " + " and ".join(reasons) + "."
+
+    return {
+        "reference_loop": ref_loop,
+        "medium_depths": sorted(medium_set),
+        "min_pass_at_k": min_pass_at_k,
+        "min_format_rate": min_format_rate,
+        "medium_pass_at_k": ref_stats["medium_pass_at_k"],
+        "medium_format_rate": ref_stats["medium_format_rate"],
+        "medium_reward_std": ref_stats["medium_reward_std"],
+        "passes_pass_at_k": passes_pak,
+        "passes_format_rate": passes_fmt,
+        "needs_sft": needs_sft,
+        "decision": decision,
+        "reason": reason,
+        "per_loop": per_loop,
+    }
+
+
+def format_summary_table(
+    metrics_rows: Sequence[dict[str, Any]],
+    gate_result: dict[str, Any] | None = None,
+) -> str:
+    """Render an aligned calibration table plus optional SFT decision gate summary."""
+    pass_k = int(metrics_rows[0].get("pass_k", 4)) if metrics_rows else 4
+    pass_k_col = f"Pass@{pass_k}"
+
+    header = (
+        f"{'L':>2} | {'Depth':>5} | {'N':>4} | {'Pass@1':>7} | {pass_k_col:>7} | "
+        f"{'Boxed%':>7} | {'MeanTok':>7} | {'P90Tok':>6} | {'ms/prob':>8} | "
+        f"{'RwdStd':>6} | {'VRAM(GiB)':>9}"
+    )
+    sep = "-" * len(header)
+    lines = [header, sep]
+
+    sorted_rows = sorted(
+        metrics_rows, key=lambda r: (int(r["num_loops"]), int(r["depth"]))
+    )
+    for row in sorted_rows:
+        lines.append(
+            f"{int(row['num_loops']):>2} | "
+            f"{int(row['depth']):>5} | "
+            f"{int(row.get('num_problems', 0)):>4} | "
+            f"{100.0 * float(row.get('pass_at_1', 0.0)):>6.1f}% | "
+            f"{100.0 * float(row.get('pass_at_k', 0.0)):>6.1f}% | "
+            f"{100.0 * float(row.get('format_rate', 0.0)):>6.1f}% | "
+            f"{float(row.get('mean_tokens', 0.0)):>7.1f} | "
+            f"{float(row.get('p90_tokens', 0.0)):>6.1f} | "
+            f"{float(row.get('latency_ms_per_problem', 0.0)):>8.1f} | "
+            f"{float(row.get('mean_group_reward_std', 0.0)):>6.3f} | "
+            f"{float(row.get('peak_vram_gb', 0.0)):>9.2f}"
+        )
+
+    if gate_result is not None:
+        depths_str = ", ".join(str(d) for d in gate_result["medium_depths"])
+        lines.append("")
+        lines.append(f"=== SFT Decision Gate (d in {{{depths_str}}}) ===")
+        for key in sorted(gate_result["per_loop"], key=lambda k: int(k)):
+            stats = gate_result["per_loop"][key]
+            status = "RUN_SFT" if stats["needs_sft"] else "SKIP_SFT"
+            lines.append(
+                f"  L={stats['num_loops']}: {pass_k_col}={100.0 * stats['medium_pass_at_k']:.1f}%, "
+                f"format_rate={100.0 * stats['medium_format_rate']:.1f}%, "
+                f"reward_std={stats['medium_reward_std']:.3f} -> {status}"
+            )
+        lines.append(
+            f"Decision (ref L={gate_result['reference_loop']}): "
+            f"{gate_result['decision']} — {gate_result['reason']}"
+        )
+
+    return "\n".join(lines)
+
+
+def _generate_grouped(
+    model: Any,
+    text_tok: Any,
+    prompts: Sequence[str],
+    *,
+    prompt_batch_size: int,
+    num_return_sequences: int,
+    do_sample: bool,
+    temperature: float,
+    max_new_tokens: int,
+    eos_ids: list[int],
+    pad_token_id: int | None,
+    torch_mod: Any | None,
+    use_torch: bool,
+    use_cuda: bool,
+) -> tuple[list[list[str]], list[list[int]], float]:
+    """Run batched generation and return (texts_per_prompt, token_counts_per_prompt, elapsed_ms)."""
+    eos_set = set(eos_ids)
+    device = _get_model_device(model) if use_torch else None
+    has_padding_side = hasattr(text_tok, "padding_side")
+    orig_padding_side = getattr(text_tok, "padding_side", None)
+    if has_padding_side:
+        try:
+            text_tok.padding_side = "left"
+        except (AttributeError, TypeError):
+            has_padding_side = False
+
+    all_texts: list[list[str]] = []
+    all_tok_counts: list[list[int]] = []
+    total_ms = 0.0
+
+    ctx = torch_mod.inference_mode() if torch_mod is not None else nullcontext()
+    try:
+        with ctx:
+            for start in range(0, len(prompts), prompt_batch_size):
+                batch_prompts = list(prompts[start : start + prompt_batch_size])
+                tok_kwargs: dict[str, Any] = {"padding": True}
+                if use_torch:
+                    tok_kwargs["return_tensors"] = "pt"
+                encoded = text_tok(batch_prompts, **tok_kwargs)
+
+                input_ids = encoded["input_ids"]
+                attention_mask = encoded.get("attention_mask")
+                if use_torch and device is not None:
+                    input_ids = input_ids.to(device)
+                    if attention_mask is not None:
+                        attention_mask = attention_mask.to(device)
+
+                if hasattr(input_ids, "shape"):
+                    prompt_len = int(input_ids.shape[1])
+                else:
+                    prompt_len = len(input_ids[0]) if input_ids else 0
+
+                gen_kwargs: dict[str, Any] = {
+                    "input_ids": input_ids,
+                    "max_new_tokens": max_new_tokens,
+                    "num_return_sequences": num_return_sequences,
+                    "do_sample": do_sample,
+                }
+                if attention_mask is not None:
+                    gen_kwargs["attention_mask"] = attention_mask
+                if pad_token_id is not None:
+                    gen_kwargs["pad_token_id"] = pad_token_id
+                if do_sample:
+                    # Omit temperature when do_sample=False for transformers 5.x compatibility.
+                    gen_kwargs["temperature"] = temperature
+
+                if use_cuda:
+                    torch_mod.cuda.synchronize()
+                t0 = time.perf_counter()
+                output_ids = model.generate(**gen_kwargs)
+                if use_cuda:
+                    torch_mod.cuda.synchronize()
+                total_ms += (time.perf_counter() - t0) * 1000.0
+
+                expected = len(batch_prompts) * num_return_sequences
+                if len(output_ids) != expected:
+                    raise RuntimeError(
+                        f"model.generate returned {len(output_ids)} sequences, "
+                        f"expected {expected} ({len(batch_prompts)} x {num_return_sequences})."
+                    )
+
+                for p_idx in range(len(batch_prompts)):
+                    seq_texts: list[str] = []
+                    seq_counts: list[int] = []
+                    base = p_idx * num_return_sequences
+                    for r_idx in range(num_return_sequences):
+                        full_seq = _to_id_list(output_ids[base + r_idx])
+                        gen_ids = _trim_generated_ids(
+                            full_seq[prompt_len:],
+                            eos_ids=eos_set,
+                            pad_token_id=pad_token_id,
+                        )
+                        decoded = str(text_tok.decode(gen_ids, skip_special_tokens=True))
+                        exact_count = count_tokens(decoded, tokenizer=text_tok)
+                        seq_texts.append(decoded)
+                        seq_counts.append(exact_count)
+                    all_texts.append(seq_texts)
+                    all_tok_counts.append(seq_counts)
+    finally:
+        if has_padding_side:
+            try:
+                text_tok.padding_side = orig_padding_side
+            except (AttributeError, TypeError):
+                pass
+
+    return all_texts, all_tok_counts, total_ms
+
+
+def evaluate_depth_group(
+    model: Any,
+    tokenizer: Any,
+    rows: Sequence[dict[str, Any]],
+    *,
+    num_loops: int,
+    config: EvalConfig,
+    samples_per_depth: int = 3,
+    use_chat_template: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Evaluate a single (num_loops, depth) group for pass@1, pass@k, tokens, latency, VRAM."""
+    if not rows:
+        raise ValueError("evaluate_depth_group received an empty rows sequence.")
+
+    torch_mod = _get_torch()
+    use_cuda = _is_cuda_available(torch_mod)
+    use_torch = _is_torch_module(model, torch_mod)
+
+    text_tok = get_text_tokenizer(tokenizer)
+    eos_ids = _resolve_eos_token_ids(text_tok, model)
+    pad_token_id = _ensure_pad_token_id(text_tok, eos_ids)
+
+    set_num_loops(model, num_loops)
+    depth = int(rows[0]["depth"])
+    task = str(rows[0].get("task", config.task))
+    prompts = [_format_prompt(row, text_tok, use_chat_template) for row in rows]
+
+    if use_cuda:
+        reset_stats = getattr(torch_mod.cuda, "reset_peak_memory_stats", None)
+        if callable(reset_stats):
+            reset_stats()
+
+    # Greedy pass@1
+    greedy_batch_size = max(1, int(config.batch_size))
+    greedy_texts, greedy_counts, greedy_ms = _generate_grouped(
+        model,
+        text_tok,
+        prompts,
+        prompt_batch_size=greedy_batch_size,
+        num_return_sequences=1,
+        do_sample=False,
+        temperature=config.greedy_temperature,
+        max_new_tokens=config.max_new_tokens,
+        eos_ids=eos_ids,
+        pad_token_id=pad_token_id,
+        torch_mod=torch_mod,
+        use_torch=use_torch,
+        use_cuda=use_cuda,
+    )
+
+    # Sampled pass@k (40 GB A100-safe: cap concurrent sequences to <= max(batch_size, pass_k))
+    pass_k = int(config.pass_k)
+    sample_prompt_batch_size = max(1, int(config.batch_size) // max(1, pass_k))
+    sample_texts, sample_counts, sample_ms = _generate_grouped(
+        model,
+        text_tok,
+        prompts,
+        prompt_batch_size=sample_prompt_batch_size,
+        num_return_sequences=pass_k,
+        do_sample=True,
+        temperature=config.sample_temperature,
+        max_new_tokens=config.max_new_tokens,
+        eos_ids=eos_ids,
+        pad_token_id=pad_token_id,
+        torch_mod=torch_mod,
+        use_torch=use_torch,
+        use_cuda=use_cuda,
+    )
+
+    if use_cuda:
+        max_alloc = getattr(torch_mod.cuda, "max_memory_allocated", None)
+        peak_vram_gb = float(max_alloc() / (1024 ** 3)) if callable(max_alloc) else 0.0
+    else:
+        peak_vram_gb = 0.0
+
+    greedy_correct: list[bool] = []
+    greedy_has_box: list[bool] = []
+    greedy_tok_list: list[int] = []
+
+    sample_pass_k_list: list[float] = []
+    all_sample_correct: list[bool] = []
+    all_sample_has_box: list[bool] = []
+    all_sample_tok_list: list[int] = []
+    group_reward_stds: list[float] = []
+    sample_records: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(rows):
+        row_task = str(row.get("task", task))
+        gt = str(row["ground_truth"])
+        rg_entry = row.get("rg_entry")
+
+        g_text = greedy_texts[idx][0]
+        g_toks = greedy_counts[idx][0]
+        g_pred = extract_boxed(g_text)
+        g_box = g_pred is not None
+        g_ok = bool(g_box and verify_answer(g_pred, row_task, gt, rg_entry=rg_entry))
+        g_reward, _ = compute_reward(
+            g_text,
+            gt,
+            g_toks,
+            budget_tokens=config.max_new_tokens,
+            lam=0.0,
+            task=row_task,
+            rg_entry=rg_entry,
+        )
+        greedy_correct.append(g_ok)
+        greedy_has_box.append(g_box)
+        greedy_tok_list.append(g_toks)
+
+        s_details: list[dict[str, Any]] = []
+        s_rewards: list[float] = []
+        num_s_correct = 0
+        for s_text, s_toks in zip(sample_texts[idx], sample_counts[idx]):
+            s_pred = extract_boxed(s_text)
+            s_box = s_pred is not None
+            s_ok = bool(s_box and verify_answer(s_pred, row_task, gt, rg_entry=rg_entry))
+            s_reward, _ = compute_reward(
+                s_text,
+                gt,
+                s_toks,
+                budget_tokens=config.max_new_tokens,
+                lam=0.0,
+                task=row_task,
+                rg_entry=rg_entry,
+            )
+            if s_ok:
+                num_s_correct += 1
+            all_sample_correct.append(s_ok)
+            all_sample_has_box.append(s_box)
+            all_sample_tok_list.append(s_toks)
+            s_rewards.append(s_reward)
+            s_details.append(
+                {
+                    "raw_text": s_text,
+                    "extracted_pred": s_pred,
+                    "has_box": s_box,
+                    "correct": s_ok,
+                    "token_count": s_toks,
+                    "reward": s_reward,
+                }
+            )
+
+        pak = compute_pass_at_k(len(sample_texts[idx]), num_s_correct, pass_k)
+        sample_pass_k_list.append(pak)
+        r_std = float(np.std(np.asarray(s_rewards, dtype=np.float64)))
+        group_reward_stds.append(r_std)
+
+        if idx < samples_per_depth:
+            sample_records.append(
+                {
+                    "run_id": config.run_id,
+                    "num_loops": num_loops,
+                    "depth": depth,
+                    "task": row_task,
+                    "id": row.get("id"),
+                    "prompt": row["prompt"],
+                    "ground_truth": gt,
+                    "pass_at_1": float(g_ok),
+                    "pass_at_k": pak,
+                    "group_reward_std": r_std,
+                    "greedy": {
+                        "raw_text": g_text,
+                        "extracted_pred": g_pred,
+                        "has_box": g_box,
+                        "correct": g_ok,
+                        "token_count": g_toks,
+                        "reward": g_reward,
+                    },
+                    "samples": s_details,
+                }
+            )
+
+    n = len(rows)
+    greedy_tok_arr = np.asarray(greedy_tok_list, dtype=np.float64)
+    sample_tok_arr = np.asarray(all_sample_tok_list, dtype=np.float64)
+    std_arr = np.asarray(group_reward_stds, dtype=np.float64)
+
+    pass_at_k_val = float(np.mean(sample_pass_k_list))
+    metrics_row: dict[str, Any] = {
+        "run_id": config.run_id,
+        "model_name": config.model_name,
+        "task": task,
+        "num_loops": num_loops,
+        "depth": depth,
+        "num_problems": n,
+        "pass_k": pass_k,
+        "pass_at_1": float(np.mean(greedy_correct)),
+        "pass_at_k": pass_at_k_val,
+        "format_rate": float(np.mean(greedy_has_box)),
+        "sample_accuracy": float(np.mean(all_sample_correct)),
+        "sample_format_rate": float(np.mean(all_sample_has_box)),
+        "mean_tokens": float(np.mean(greedy_tok_arr)),
+        "p90_tokens": float(np.percentile(greedy_tok_arr, 90)),
+        "sample_mean_tokens": float(np.mean(sample_tok_arr)),
+        "sample_p90_tokens": float(np.percentile(sample_tok_arr, 90)),
+        "latency_ms_per_problem": float(greedy_ms / n),
+        "sample_latency_ms_per_problem": float(sample_ms / n),
+        "mean_group_reward_std": float(np.mean(std_arr)),
+        "nonzero_variance_rate": float(np.mean(std_arr > 0.0)),
+        "peak_vram_gb": peak_vram_gb,
+    }
+    if pass_k == 4:
+        metrics_row["pass_at_4"] = pass_at_k_val
+
+    return metrics_row, sample_records
+
+
+def run_baseline_eval(
+    model: Any,
+    tokenizer: Any,
+    config: EvalConfig | None = None,
+    *,
+    rows: Sequence[dict[str, Any]] | None = None,
+    max_per_depth: int | None = None,
+    samples_per_depth: int = 3,
+    use_chat_template: bool = False,
+    resume: bool = False,
+    print_summary: bool = True,
+) -> dict[str, Any]:
+    """Run zero-shot baseline sweep across ``config.eval_loops`` and depths.
+
+    Streams metrics and sample transcripts atomically to ``runs/<run_id>/``,
+    clears CUDA cache between loop sweeps, restores the model's initial loop
+    count, and evaluates the Phase 3 SFT decision gate.
+    """
+    cfg = config if config is not None else EvalConfig()
+    seed_everything(cfg.seed)
+
+    paths = prepare_run_dir(cfg.run_id, runs_root=cfg.runs_root)
+    atomic_write_json(paths["config_path"], cfg.to_dict())
+
+    dataset_rows = list(rows) if rows is not None else load_jsonl(cfg.dataset_path)
+    grouped_rows: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in dataset_rows:
+        grouped_rows[int(row["depth"])].append(row)
+
+    depths = sorted(grouped_rows.keys())
+    if max_per_depth is not None:
+        if max_per_depth < 1:
+            raise ValueError(f"max_per_depth must be >= 1, got {max_per_depth}.")
+        for d in depths:
+            grouped_rows[d] = grouped_rows[d][:max_per_depth]
+
+    metrics_logger = JsonlLogger(paths["metrics_path"])
+    samples_logger = JsonlLogger(paths["samples_path"])
+
+    completed_pairs: set[tuple[int, int]] = set()
+    all_metrics: list[dict[str, Any]] = []
+    if resume and paths["metrics_path"].exists():
+        all_metrics = metrics_logger.read_all()
+        completed_pairs = {
+            (int(r["num_loops"]), int(r["depth"])) for r in all_metrics
+        }
+    elif not resume:
+        if paths["metrics_path"].exists():
+            paths["metrics_path"].unlink()
+        if paths["samples_path"].exists():
+            paths["samples_path"].unlink()
+
+    torch_mod = _get_torch()
+    initial_loops = get_num_loops(model)
+    eval_fn = getattr(model, "eval", None)
+    if callable(eval_fn):
+        eval_fn()
+
+    try:
+        for num_loops in cfg.eval_loops:
+            L = int(num_loops)
+            set_num_loops(model, L)
+            for depth in depths:
+                if (L, depth) in completed_pairs:
+                    continue
+                metric_row, sample_records = evaluate_depth_group(
+                    model,
+                    tokenizer,
+                    grouped_rows[depth],
+                    num_loops=L,
+                    config=cfg,
+                    samples_per_depth=samples_per_depth,
+                    use_chat_template=use_chat_template,
+                )
+                metrics_logger.append(metric_row)
+                for sample_row in sample_records:
+                    samples_logger.append(sample_row)
+                all_metrics.append(metric_row)
+                completed_pairs.add((L, depth))
+
+            _clear_cuda_cache(torch_mod)
+    finally:
+        set_num_loops(model, initial_loops)
+
+    gate_result: dict[str, Any] | None = None
+    if all_metrics:
+        try:
+            gate_result = evaluate_sft_gate(all_metrics)
+        except ValueError:
+            gate_result = None
+
+    summary_table = format_summary_table(all_metrics, gate_result)
+    summary_payload: dict[str, Any] = {
+        "config": cfg.to_dict(),
+        "metrics": all_metrics,
+        "sft_gate": gate_result,
+    }
+    atomic_write_json(paths["run_dir"] / "summary.json", summary_payload)
+
+    if print_summary:
+        print(summary_table)
+
+    return {
+        "paths": paths,
+        "metrics": all_metrics,
+        "sft_gate": gate_result,
+        "summary_table": summary_table,
+    }
