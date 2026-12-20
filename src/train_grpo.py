@@ -451,7 +451,7 @@ def _generate_greedy_single(
     eos_ids: list[int],
     pad_token_id: int | None,
 ) -> list[tuple[str, int]]:
-    """Generate greedy completions one prompt at a time (40 GB VRAM safe)."""
+    """Generate greedy completions in batches of up to 6 (single call for 5 val / 6 audit prompts)."""
     torch_mod = _get_torch()
     use_cuda = _is_cuda_available(torch_mod)
     use_torch = _is_torch_module(model, torch_mod)
@@ -480,7 +480,7 @@ def _generate_greedy_single(
 
     outputs: list[tuple[str, int]] = []
     ctx = torch_mod.inference_mode() if torch_mod is not None else nullcontext()
-    batch_size = 4
+    batch_size = 6
     try:
         with ctx:
             for start in range(0, len(formatted_prompts), batch_size):
@@ -1032,7 +1032,9 @@ def run_grpo_training(
     atomic_write_json(paths["config_path"], cfg.to_dict())
 
     if model is None or tokenizer is None:
-        model, tokenizer = load_model_from_config(cfg, apply_lora=True, max_seq_length=2048)
+        # Prompts (~180 tok) + completions (<=320 tok) stay under ~550 tokens;
+        # max_seq_length=1024 frees extra VRAM for Unsloth's 16-bit MoE expert cache.
+        model, tokenizer = load_model_from_config(cfg, apply_lora=True, max_seq_length=1024)
 
     if checkpoint_info is not None and checkpoint_info["kind"] == "adapter":
         model = _load_adapter_weights_for_resume(model, checkpoint_info["path"])
