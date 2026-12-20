@@ -607,5 +607,68 @@ def test_live_progress_logging(
     out = capsys.readouterr().out
     assert "[eval_runner] run_id=live_log_test" in out
     assert "has_chat_template=False" in out
+    assert "eos_token_id=[2]" in out
     assert "[1/2] L=1 d= 4" in out
     assert "[2/2] L=3 d= 4" in out
+    assert "pass@1=" in out
+    assert "format_rate=" in out
+    assert "mean_tokens=" in out
+    assert "ms/tok=" in out
+
+
+def test_chat_template_and_full_eos_token_id_list(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tok = _SubtokenMockTokenizer(pad_token_id=0)
+    tok.eos_token_id = 200006
+    tok.chat_template = "FAKE_JINJA_TEMPLATE"
+
+    def _apply_chat_template(
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+    ) -> str:
+        assert tokenize is False
+        assert add_generation_prompt is True
+        return f"CHAT_WRAPPED {messages[0]['content']}"
+
+    tok.apply_chat_template = _apply_chat_template  # type: ignore[attr-defined]
+
+    row = {
+        "id": "nhop_d04_00000",
+        "task": "nhop",
+        "depth": 4,
+        "prompt": "P_CHAT",
+        "ground_truth": "A1",
+        "intermediate_states": ["S0", "A1"],
+        "rg_entry": None,
+    }
+    greedy_map = {(3, "CHAT_WRAPPED P_CHAT"): "\\boxed{A1}"}
+    sample_map = {(3, "CHAT_WRAPPED P_CHAT"): ["\\boxed{A1}"] * 4}
+    model = _ScriptedLoopedMockModel(tok, greedy_map, sample_map, initial_loops=3)
+    model.generation_config = SimpleNamespace(eos_token_id=[200006, 199999])
+
+    cfg = EvalConfig(
+        run_id="chat_eos_test",
+        eval_loops=[3],
+        pass_k=4,
+        batch_size=4,
+        runs_root=str(tmp_path),
+    )
+    res = run_baseline_eval(
+        model,
+        tok,
+        cfg,
+        rows=[row],
+        print_summary=False,
+        verbose=True,
+    )
+    out = capsys.readouterr().out
+    assert "has_chat_template=True" in out
+    assert "use_chat_template=True" in out
+    assert "eos_token_id=[200006, 199999, 2]" in out
+    assert res["metrics"][0]["pass_at_1"] == pytest.approx(1.0)
+    for call in model.generate_calls:
+        assert call["kwargs"]["eos_token_id"] == [200006, 199999, 2]

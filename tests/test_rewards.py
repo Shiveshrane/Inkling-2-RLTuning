@@ -42,6 +42,30 @@ def test_extract_boxed_cases() -> None:
     )
 
 
+def test_extract_boxed_nhop_d08_00000_regression() -> None:
+    """Replicate nhop_d08_00000 greedy transcript where trailing empty \\boxed{} followed \\boxed{R9}."""
+    transcript = (
+        "\nHop 1: I2 -> V7\nHop 2: V7 -> D1\nHop 3: D1 -> Z8\nHop 4: Z8 -> A9\n"
+        "Hop 5: A9 -> B5\nHop 6: B5 -> I3\nHop 7: I3 -> U5\nHop 8: U5 -> R9\n"
+        "The node after exactly 8 hops is \\boxed{R9}.We need answer math problem. "
+        "Start I2. Hop8 U5->R9: node R9. Answer R9. Need final inside boxed. "
+        "User says put final answer inside \\boxed{}. We can include concise explanation."
+    )
+    assert extract_boxed(transcript) == "R9"
+    reward, info = compute_reward(
+        text=transcript,
+        ground_truth="R9",
+        token_count=381,
+        budget_tokens=384,
+        lam=0.0,
+        task="nhop",
+    )
+    assert reward == pytest.approx(1.0)
+    assert info["pred"] == "R9"
+    assert info["correct"] is True
+    assert info["has_box"] is True
+
+
 # ---------------------------------------------------------------------------
 # 50 positive formatted cases (25 Track A + 25 Track B) => reward == 1.0
 # ---------------------------------------------------------------------------

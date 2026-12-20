@@ -72,15 +72,21 @@ def _get_model_device(model: Any) -> Any | None:
     return None
 
 
-def _resolve_eos_token_ids(text_tok: Any, model: Any) -> list[int]:
-    """Collect EOS token IDs from tokenizer and model generation_config/config."""
-    candidates: list[Any] = [getattr(text_tok, "eos_token_id", None)]
+def _resolve_eos_token_ids(tokenizer: Any, text_tok: Any, model: Any) -> list[int]:
+    """Collect all EOS token IDs from tokenizer, processor, generation_config, and config."""
+    candidates: list[Any] = [
+        getattr(text_tok, "eos_token_id", None),
+        getattr(tokenizer, "eos_token_id", None),
+    ]
     gen_cfg = getattr(model, "generation_config", None)
     if gen_cfg is not None:
         candidates.append(getattr(gen_cfg, "eos_token_id", None))
     model_cfg = getattr(model, "config", None)
     if model_cfg is not None:
         candidates.append(getattr(model_cfg, "eos_token_id", None))
+        text_cfg = getattr(model_cfg, "text_config", None)
+        if text_cfg is not None:
+            candidates.append(getattr(text_cfg, "eos_token_id", None))
 
     eos_ids: list[int] = []
     for raw in candidates:
@@ -92,6 +98,18 @@ def _resolve_eos_token_ids(text_tok: Any, model: Any) -> list[int]:
                 if isinstance(item, int) and not isinstance(item, bool) and item not in eos_ids:
                     eos_ids.append(item)
     return eos_ids
+
+
+def _resolve_chat_template_owner(tokenizer: Any, text_tok: Any) -> Any | None:
+    """Return whichever of text_tok or outer processor carries a non-empty chat_template."""
+    for candidate in (text_tok, tokenizer):
+        if candidate is None:
+            continue
+        if getattr(candidate, "chat_template", None) and callable(
+            getattr(candidate, "apply_chat_template", None)
+        ):
+            return candidate
+    return None
 
 
 def _ensure_pad_token_id(text_tok: Any, eos_ids: list[int]) -> int | None:
@@ -116,13 +134,18 @@ def _ensure_pad_token_id(text_tok: Any, eos_ids: list[int]) -> int | None:
     return None
 
 
-def _format_prompt(row: dict[str, Any], text_tok: Any, use_chat_template: bool) -> str:
+def _format_prompt(
+    row: dict[str, Any],
+    tokenizer: Any,
+    text_tok: Any,
+    use_chat_template: bool,
+) -> str:
     prompt = str(row["prompt"])
-    if use_chat_template and getattr(text_tok, "chat_template", None):
-        apply_fn = getattr(text_tok, "apply_chat_template", None)
-        if callable(apply_fn):
+    if use_chat_template:
+        owner = _resolve_chat_template_owner(tokenizer, text_tok)
+        if owner is not None:
             return str(
-                apply_fn(
+                owner.apply_chat_template(
                     [{"role": "user", "content": prompt}],
                     tokenize=False,
                     add_generation_prompt=True,
@@ -419,6 +442,8 @@ def _generate_grouped(
                 }
                 if attention_mask is not None:
                     gen_kwargs["attention_mask"] = attention_mask
+                if eos_ids:
+                    gen_kwargs["eos_token_id"] = list(eos_ids)
                 if pad_token_id is not None:
                     gen_kwargs["pad_token_id"] = pad_token_id
                 if do_sample:
@@ -475,7 +500,7 @@ def evaluate_depth_group(
     num_loops: int,
     config: EvalConfig,
     samples_per_depth: int = 3,
-    use_chat_template: bool = False,
+    use_chat_template: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Evaluate a single (num_loops, depth) group for pass@1, pass@k, tokens, latency, VRAM."""
     if not rows:
@@ -486,13 +511,13 @@ def evaluate_depth_group(
     use_torch = _is_torch_module(model, torch_mod)
 
     text_tok = get_text_tokenizer(tokenizer)
-    eos_ids = _resolve_eos_token_ids(text_tok, model)
+    eos_ids = _resolve_eos_token_ids(tokenizer, text_tok, model)
     pad_token_id = _ensure_pad_token_id(text_tok, eos_ids)
 
     set_num_loops(model, num_loops)
     depth = int(rows[0]["depth"])
     task = str(rows[0].get("task", config.task))
-    prompts = [_format_prompt(row, text_tok, use_chat_template) for row in rows]
+    prompts = [_format_prompt(row, tokenizer, text_tok, use_chat_template) for row in rows]
 
     if use_cuda:
         reset_stats = getattr(torch_mod.cuda, "reset_peak_memory_stats", None)
@@ -645,6 +670,9 @@ def evaluate_depth_group(
     std_arr = np.asarray(group_reward_stds, dtype=np.float64)
 
     pass_at_k_val = float(np.mean(sample_pass_k_list))
+    mean_tokens_val = float(np.mean(greedy_tok_arr))
+    latency_ms_per_prob = float(greedy_ms / n)
+    ms_per_token = float(latency_ms_per_prob / mean_tokens_val) if mean_tokens_val > 0.0 else 0.0
     metrics_row: dict[str, Any] = {
         "run_id": config.run_id,
         "model_name": config.model_name,
@@ -658,11 +686,12 @@ def evaluate_depth_group(
         "format_rate": float(np.mean(greedy_has_box)),
         "sample_accuracy": float(np.mean(all_sample_correct)),
         "sample_format_rate": float(np.mean(all_sample_has_box)),
-        "mean_tokens": float(np.mean(greedy_tok_arr)),
+        "mean_tokens": mean_tokens_val,
         "p90_tokens": float(np.percentile(greedy_tok_arr, 90)),
         "sample_mean_tokens": float(np.mean(sample_tok_arr)),
         "sample_p90_tokens": float(np.percentile(sample_tok_arr, 90)),
-        "latency_ms_per_problem": float(greedy_ms / n),
+        "latency_ms_per_problem": latency_ms_per_prob,
+        "ms_per_token": ms_per_token,
         "sample_latency_ms_per_problem": float(sample_ms / n),
         "mean_group_reward_std": float(np.mean(std_arr)),
         "nonzero_variance_rate": float(np.mean(std_arr > 0.0)),
@@ -682,7 +711,7 @@ def run_baseline_eval(
     rows: Sequence[dict[str, Any]] | None = None,
     max_per_depth: int | None = None,
     samples_per_depth: int = 3,
-    use_chat_template: bool = False,
+    use_chat_template: bool = True,
     resume: bool = False,
     print_summary: bool = True,
     verbose: bool = True,
@@ -734,7 +763,8 @@ def run_baseline_eval(
         eval_fn()
 
     text_tok = get_text_tokenizer(tokenizer)
-    has_chat_template = bool(getattr(text_tok, "chat_template", None))
+    has_chat_template = _resolve_chat_template_owner(tokenizer, text_tok) is not None
+    eos_ids = _resolve_eos_token_ids(tokenizer, text_tok, model)
     total_groups = len(cfg.eval_loops) * len(depths)
     done_groups = 0
     sweep_t0 = time.perf_counter()
@@ -743,7 +773,9 @@ def run_baseline_eval(
         print(
             f"[eval_runner] run_id={cfg.run_id} | loops={list(cfg.eval_loops)} | "
             f"depths={depths} | groups={total_groups} | "
-            f"has_chat_template={has_chat_template} | use_chat_template={use_chat_template}",
+            f"has_chat_template={has_chat_template} | "
+            f"use_chat_template={use_chat_template} | "
+            f"eos_token_id={eos_ids}",
             flush=True,
         )
 
@@ -782,8 +814,9 @@ def run_baseline_eval(
                         f"(n={metric_row['num_problems']}) | "
                         f"pass@1={metric_row['pass_at_1']:.1%} "
                         f"pass@{cfg.pass_k}={metric_row['pass_at_k']:.1%} "
-                        f"boxed={metric_row['format_rate']:.1%} "
-                        f"tok={metric_row['mean_tokens']:.1f} "
+                        f"format_rate={metric_row['format_rate']:.1%} "
+                        f"mean_tokens={metric_row['mean_tokens']:.1f} "
+                        f"ms/tok={metric_row['ms_per_token']:.1f} "
                         f"ms/prob={metric_row['latency_ms_per_problem']:.0f} "
                         f"rwd_std={metric_row['mean_group_reward_std']:.3f} "
                         f"vram={metric_row['peak_vram_gb']:.2f}GiB "
