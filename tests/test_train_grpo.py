@@ -219,10 +219,10 @@ def test_build_grpo_config_kwargs_a100_40gb_safe(tmp_path: Path) -> None:
     assert kwargs["per_device_train_batch_size"] == 2
     assert kwargs["gradient_accumulation_steps"] == 2
     assert kwargs["num_generations"] == 4
-    assert kwargs["max_completion_length"] == 384
+    assert kwargs["max_completion_length"] == 320
     assert kwargs["learning_rate"] == pytest.approx(5e-6)
     assert kwargs["beta"] == pytest.approx(0.04)
-    assert kwargs["warmup_steps"] == 9
+    assert kwargs["warmup_steps"] == 6
     assert "warmup_ratio" not in kwargs
     assert "max_prompt_length" not in kwargs
     assert kwargs["use_vllm"] is False
@@ -239,19 +239,22 @@ def test_curriculum_restoration_on_resume() -> None:
     reward_fn = BudgetScheduleReward(
         stages=cfg.budget_stages,
         unconstrained=cfg.unconstrained,
-        max_completion_length=cfg.max_completion_length,
+        max_completion_length=None,
     )
-    for step, expected_name, expected_budget in (
-        (0, "Phase A", 220),
-        (10, "Phase A", 220),
-        (60, "Phase B", 100),
-        (120, "Phase C", 25),
-        (179, "Phase C", 25),
+    for step, expected_name, expected_budget, expected_max_len in (
+        (0, "Phase A", 160, 320),
+        (10, "Phase A", 160, 320),
+        (30, "Phase B", 80, 256),
+        (75, "Phase C", 25, 192),
+        (119, "Phase C", 25, 192),
     ):
         stage = restore_curriculum_for_step(reward_fn, step)
         assert stage.name == expected_name
         assert reward_fn.current_budget == expected_budget
-        assert reward_fn.current_lam == pytest.approx(compute_ramp_lam(expected_budget, 384))
+        assert reward_fn.current_max_completion_length == expected_max_len
+        assert reward_fn.current_lam == pytest.approx(
+            compute_ramp_lam(expected_budget, expected_max_len)
+        )
 
 
 def test_checkpoint_discovery_prefers_complete_trainer_ckpt(tmp_path: Path) -> None:
@@ -367,7 +370,7 @@ def test_monitor_callback_audit_metrics_samples_and_adapters(tmp_path: Path, cap
     for key in REQUIRED_METRIC_KEYS:
         assert key in m0
     assert m0["step"] == 10
-    assert m0["current_budget"] == 220
+    assert m0["current_budget"] == 160
     assert m0["reward_std"] > 0.0
     assert m0["loss"] is not None
 

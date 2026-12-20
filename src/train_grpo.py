@@ -1066,7 +1066,7 @@ def run_grpo_training(
         tokenizer=text_tok,
         initial_step=resumed_from_step,
         unconstrained=cfg.unconstrained,
-        max_completion_length=cfg.max_completion_length,
+        max_completion_length=None,
         pad_token_id=pad_token_id,
         eos_token_ids=eos_ids,
     )
@@ -1080,7 +1080,8 @@ def run_grpo_training(
             f"(G={cfg.num_generations}) | lora={cfg.lora_target_modules} | "
             f"train_n={len(formatted_train)} | val_n={len(formatted_val)} | "
             f"depths={cfg.train_depths} | stage={active_stage.name} "
-            f"(budget={active_stage.budget_tokens}, lam={reward_fn.current_lam:.5f}) | "
+            f"(budget={active_stage.budget_tokens}, max_len={active_stage.max_completion_length}, "
+            f"lam={reward_fn.current_lam:.5f}) | "
             f"eos={eos_ids} | pad={pad_token_id}",
             flush=True,
         )
@@ -1131,6 +1132,7 @@ def run_grpo_training(
             },
         )
         trainer = GRPOTrainer(**trainer_kwargs)
+        curriculum_cb.bind_trainer(trainer)
 
         resume_arg: str | None = None
         if checkpoint_info is not None and checkpoint_info["kind"] == "trainer":
@@ -1195,7 +1197,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run_id", type=str, default="R2_nhop_L3_squeezed")
     parser.add_argument("--num_loops", type=int, default=3)
     parser.add_argument("--task", type=str, choices=("nhop", "countdown"), default="nhop")
-    parser.add_argument("--max_steps", type=int, default=180)
+    parser.add_argument("--max_steps", type=int, default=120)
     parser.add_argument("--save_steps", type=int, default=30)
     parser.add_argument("--log_steps", type=int, default=10)
     parser.add_argument("--sample_log_steps", type=int, default=30)

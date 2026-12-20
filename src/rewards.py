@@ -511,18 +511,29 @@ class _NoOpTrainerCallback:
 
 
 class BudgetCurriculumCallback(_NoOpTrainerCallback):
-    """Callback that keeps BudgetScheduleReward (and args.max_completion_length) in sync."""
+    """Callback that keeps BudgetScheduleReward and GRPOTrainer generation caps in sync."""
 
-    def __init__(self, reward_fn: BudgetScheduleReward) -> None:
+    def __init__(self, reward_fn: BudgetScheduleReward, trainer: Any | None = None) -> None:
         self.reward_fn = reward_fn
+        self._trainer: Any | None = trainer
+
+    def bind_trainer(self, trainer: Any) -> None:
+        """Bind the active GRPOTrainer so phase max_completion_length caps apply to generation."""
+        self._trainer = trainer
 
     def _sync(self, args: Any, state: Any) -> None:
         step = int(getattr(state, "global_step", 0))
         stage = self.reward_fn.update_step(step)
+        stage_max_len = int(stage.max_completion_length)
         if args is not None and hasattr(args, "max_completion_length"):
-            args.max_completion_length = stage.max_completion_length
-            if stage.lam is None or self.reward_fn.max_completion_length is not None:
-                self.reward_fn.max_completion_length = int(args.max_completion_length)
+            args.max_completion_length = stage_max_len
+        self.reward_fn.max_completion_length = stage_max_len
+        if self._trainer is not None:
+            if hasattr(self._trainer, "max_completion_length"):
+                self._trainer.max_completion_length = stage_max_len
+            gen_cfg = getattr(self._trainer, "generation_config", None)
+            if gen_cfg is not None and hasattr(gen_cfg, "max_new_tokens"):
+                gen_cfg.max_new_tokens = stage_max_len
 
     def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
         self._sync(args, state)
