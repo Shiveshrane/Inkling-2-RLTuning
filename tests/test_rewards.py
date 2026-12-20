@@ -338,8 +338,8 @@ def test_dynamic_ramp_prevents_saturation_on_240_to_330_tokens() -> None:
     stages = default_budget_curriculum(unconstrained=False, max_completion_length=320)
     assert [(s.budget_tokens, s.max_completion_length) for s in stages] == [
         (160, 320),
-        (80, 256),
-        (25, 192),
+        (80, 288),
+        (25, 224),
     ]
 
     for stage in stages:

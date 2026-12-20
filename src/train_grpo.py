@@ -1197,7 +1197,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run_id", type=str, default="R2_nhop_L3_squeezed")
     parser.add_argument("--num_loops", type=int, default=3)
     parser.add_argument("--task", type=str, choices=("nhop", "countdown"), default="nhop")
-    parser.add_argument("--max_steps", type=int, default=120)
+    parser.add_argument("--max_steps", type=int, default=90)
     parser.add_argument("--save_steps", type=int, default=30)
     parser.add_argument("--log_steps", type=int, default=10)
     parser.add_argument("--sample_log_steps", type=int, default=30)

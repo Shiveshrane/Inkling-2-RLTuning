@@ -220,9 +220,9 @@ def test_build_grpo_config_kwargs_a100_40gb_safe(tmp_path: Path) -> None:
     assert kwargs["gradient_accumulation_steps"] == 2
     assert kwargs["num_generations"] == 4
     assert kwargs["max_completion_length"] == 320
-    assert kwargs["learning_rate"] == pytest.approx(5e-6)
-    assert kwargs["beta"] == pytest.approx(0.04)
-    assert kwargs["warmup_steps"] == 6
+    assert kwargs["learning_rate"] == pytest.approx(4e-5)
+    assert kwargs["beta"] == pytest.approx(0.01)
+    assert kwargs["warmup_steps"] == 4
     assert "warmup_ratio" not in kwargs
     assert "max_prompt_length" not in kwargs
     assert kwargs["use_vllm"] is False
@@ -244,9 +244,9 @@ def test_curriculum_restoration_on_resume() -> None:
     for step, expected_name, expected_budget, expected_max_len in (
         (0, "Phase A", 160, 320),
         (10, "Phase A", 160, 320),
-        (30, "Phase B", 80, 256),
-        (75, "Phase C", 25, 192),
-        (119, "Phase C", 25, 192),
+        (25, "Phase B", 80, 288),
+        (60, "Phase C", 25, 224),
+        (89, "Phase C", 25, 224),
     ):
         stage = restore_curriculum_for_step(reward_fn, step)
         assert stage.name == expected_name

@@ -74,11 +74,11 @@ def default_budget_curriculum(
     unconstrained: bool = False,
     max_completion_length: int = 320,
 ) -> list[BudgetStage]:
-    """Return the default 120-step (30/45/45) non-saturating GRPO budget schedule.
+    """Return the default 90-step (25/35/30) non-saturating GRPO budget schedule.
 
     Progressively tightens both target budget (160 -> 80 -> 25) and per-phase
-    generation cap (320 -> 256 -> 192) to maintain positive within-group reward
-    variance and reduce A100 generation wall time in later stages.
+    generation cap (320 -> 288 -> 224) to maintain positive within-group reward
+    variance without clipping d=10/12 gradients at phase boundaries.
     """
     max_len = int(max_completion_length)
     if unconstrained:
@@ -86,36 +86,36 @@ def default_budget_curriculum(
             BudgetStage(
                 name="Control",
                 start_step=0,
-                end_step=59,
+                end_step=44,
                 budget_tokens=max_len,
                 lam=0.0,
                 max_completion_length=max_len,
             )
         ]
     max_len_a = max_len
-    max_len_b = min(max_len, 256)
-    max_len_c = min(max_len, 192)
+    max_len_b = min(max_len, 288)
+    max_len_c = min(max_len, 224)
     return [
         BudgetStage(
             name="Phase A",
             start_step=0,
-            end_step=29,
+            end_step=24,
             budget_tokens=160,
             lam=compute_ramp_lam(160, max_len_a),
             max_completion_length=max_len_a,
         ),
         BudgetStage(
             name="Phase B",
-            start_step=30,
-            end_step=74,
+            start_step=25,
+            end_step=59,
             budget_tokens=80,
             lam=compute_ramp_lam(80, max_len_b),
             max_completion_length=max_len_b,
         ),
         BudgetStage(
             name="Phase C",
-            start_step=75,
-            end_step=119,
+            start_step=60,
+            end_step=89,
             budget_tokens=25,
             lam=compute_ramp_lam(25, max_len_c),
             max_completion_length=max_len_c,
@@ -128,7 +128,7 @@ _PRESETS: dict[str, dict[str, Any]] = {
         "task": "nhop",
         "num_loops": 3,
         "unconstrained": True,
-        "max_steps": 60,
+        "max_steps": 45,
         "train_data_path": "data/track_a_train.jsonl",
         "val_data_path": "data/track_a_val.jsonl",
     },
@@ -208,12 +208,12 @@ class RunConfig:
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 2
     max_completion_length: int = 320
-    learning_rate: float = 5e-6
+    learning_rate: float = 4e-5
     lr_scheduler_type: str = "cosine"
     warmup_ratio: float = 0.05
-    beta: float = 0.04
+    beta: float = 0.01
     temperature: float = 0.8
-    max_steps: int = 120
+    max_steps: int = 90
     save_steps: int = 30
     log_steps: int = 10
     sample_log_steps: int = 30
