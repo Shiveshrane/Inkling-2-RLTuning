@@ -25,6 +25,11 @@ def get_git_commit() -> str:
     return commit if result.returncode == 0 and commit else "unknown"
 
 
+def compute_ramp_lam(budget_tokens: int, max_completion_length: int) -> float:
+    """Return smooth non-saturating penalty slope ramping 1.0 -> 0.5 across (budget, max_len]."""
+    return 0.5 / max(1, int(max_completion_length) - int(budget_tokens))
+
+
 @dataclass
 class BudgetStage:
     """Single stage of the progressive token-budget curriculum."""
@@ -33,12 +38,29 @@ class BudgetStage:
     start_step: int
     end_step: int
     budget_tokens: int
-    lam: float
-    max_completion_length: int
+    lam: float | None = None
+    max_completion_length: int = 384
 
     def contains(self, step: int) -> bool:
         """Return True if step falls within [start_step, end_step]."""
         return self.start_step <= step <= self.end_step
+
+    def effective_lam(
+        self,
+        max_completion_length: int | None = None,
+        unconstrained: bool = False,
+    ) -> float:
+        """Resolve effective slope: 0.0 if unconstrained, explicit lam, or dynamic ramp."""
+        if unconstrained:
+            return 0.0
+        if self.lam is not None:
+            return float(self.lam)
+        max_len = (
+            self.max_completion_length
+            if max_completion_length is None
+            else int(max_completion_length)
+        )
+        return compute_ramp_lam(self.budget_tokens, max_len)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -48,43 +70,47 @@ class BudgetStage:
         return cls(**data)
 
 
-def default_budget_curriculum(unconstrained: bool = False) -> list[BudgetStage]:
-    """Return the default progressive GRPO budget schedule (AGENTS.md §4.2)."""
+def default_budget_curriculum(
+    unconstrained: bool = False,
+    max_completion_length: int = 384,
+) -> list[BudgetStage]:
+    """Return the default 180-step (60/60/60) non-saturating GRPO budget schedule."""
+    max_len = int(max_completion_length)
     if unconstrained:
         return [
             BudgetStage(
                 name="Control",
                 start_step=0,
-                end_step=239,
-                budget_tokens=384,
+                end_step=179,
+                budget_tokens=max_len,
                 lam=0.0,
-                max_completion_length=384,
+                max_completion_length=max_len,
             )
         ]
     return [
         BudgetStage(
             name="Phase A",
             start_step=0,
-            end_step=79,
-            budget_tokens=180,
-            lam=0.002,
-            max_completion_length=384,
+            end_step=59,
+            budget_tokens=220,
+            lam=compute_ramp_lam(220, max_len),
+            max_completion_length=max_len,
         ),
         BudgetStage(
             name="Phase B",
-            start_step=80,
-            end_step=159,
-            budget_tokens=80,
-            lam=0.005,
-            max_completion_length=256,
+            start_step=60,
+            end_step=119,
+            budget_tokens=100,
+            lam=compute_ramp_lam(100, max_len),
+            max_completion_length=max_len,
         ),
         BudgetStage(
             name="Phase C",
-            start_step=160,
-            end_step=239,
+            start_step=120,
+            end_step=179,
             budget_tokens=25,
-            lam=0.010,
-            max_completion_length=256,
+            lam=compute_ramp_lam(25, max_len),
+            max_completion_length=max_len,
         ),
     ]
 
@@ -147,11 +173,16 @@ class RunConfig:
     seed: int = 42
     git_commit: str = field(default_factory=get_git_commit)
 
-    # Paths
+    # Paths & filtering
     train_data_path: str = "data/track_a_train.jsonl"
     val_data_path: str = "data/track_a_val.jsonl"
     runs_root: str = "runs"
     sft_init_adapter: str | None = None
+    train_depths: list[int] | None = None
+
+    # Prompt formatting & stop tokens
+    reasoning_effort: str = "low"
+    eos_token_ids: list[int] = field(default_factory=lambda: [200006])
 
     # QLoRA defaults (AGENTS.md §4.4)
     load_in_4bit: bool = True
@@ -160,28 +191,44 @@ class RunConfig:
     lora_dropout: float = 0.0
     use_gradient_checkpointing: str = "unsloth"
 
-    # GRPO defaults (AGENTS.md §4.4)
+    # GRPO defaults (A100 40 GB safe)
     num_generations: int = 4
-    per_device_train_batch_size: int = 4
+    per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
     max_completion_length: int = 384
     learning_rate: float = 5e-6
     lr_scheduler_type: str = "cosine"
     warmup_ratio: float = 0.05
-    beta: float = 0.02
+    beta: float = 0.04
     temperature: float = 0.8
-    max_steps: int = 240
-    save_steps: int = 40
-    log_steps: int = 20
-    sample_log_steps: int = 40
+    max_steps: int = 180
+    save_steps: int = 30
+    log_steps: int = 10
+    sample_log_steps: int = 30
     num_fixed_val_samples: int = 5
 
     # Curriculum schedule
     budget_stages: list[BudgetStage] | None = None
 
     def __post_init__(self) -> None:
+        if self.task == "nhop" and self.train_depths is None:
+            self.train_depths = [6, 8, 10, 12]
+        elif self.train_depths is not None:
+            self.train_depths = [int(d) for d in self.train_depths]
+
+        self.eos_token_ids = [int(tid) for tid in self.eos_token_ids]
+        if 200010 in self.eos_token_ids:
+            raise ValueError(
+                "Token 200010 (<|end_message|>) must NOT be included in eos_token_ids."
+            )
+        if not self.eos_token_ids:
+            raise ValueError("eos_token_ids must contain at least one EOS token ID.")
+
         if self.budget_stages is None:
-            self.budget_stages = default_budget_curriculum(self.unconstrained)
+            self.budget_stages = default_budget_curriculum(
+                self.unconstrained,
+                max_completion_length=self.max_completion_length,
+            )
         elif self.budget_stages and isinstance(self.budget_stages[0], dict):
             self.budget_stages = [
                 BudgetStage.from_dict(stage) for stage in self.budget_stages  # type: ignore[arg-type]

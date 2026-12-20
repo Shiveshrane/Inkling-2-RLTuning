@@ -5,10 +5,11 @@ from __future__ import annotations
 import ast
 from collections import Counter
 from fractions import Fraction
+import json
 import re
 from typing import Any, Sequence
 
-from src.config import BudgetStage
+from src.config import BudgetStage, compute_ramp_lam
 
 _LATEX_WRAPPER_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf)\{([^{}]*)\}")
 _BOXED_TOKEN = r"\boxed{"
@@ -266,6 +267,27 @@ def _completion_to_text(completion: Any) -> str:
     return str(completion)
 
 
+def _trim_completion_ids(
+    token_ids: Sequence[int],
+    *,
+    eos_token_ids: set[int] | None = None,
+    pad_token_id: int | None = None,
+) -> list[int]:
+    """Trim completion IDs at the first EOS token and strip leading/trailing pad tokens."""
+    trimmed: list[int] = []
+    for raw_id in token_ids:
+        tid = int(raw_id)
+        if eos_token_ids is not None and tid in eos_token_ids:
+            break
+        trimmed.append(tid)
+    if pad_token_id is not None:
+        while trimmed and trimmed[0] == pad_token_id:
+            trimmed.pop(0)
+        while trimmed and trimmed[-1] == pad_token_id:
+            trimmed.pop()
+    return trimmed
+
+
 class BudgetScheduleReward:
     """Stateful TRL-compatible GRPO reward callable updated by BudgetCurriculumCallback."""
 
@@ -276,14 +298,30 @@ class BudgetScheduleReward:
         stages: Sequence[BudgetStage],
         tokenizer: Any | None = None,
         initial_step: int = 0,
+        *,
+        unconstrained: bool = False,
+        max_completion_length: int | None = None,
+        pad_token_id: int | None = None,
+        eos_token_ids: Sequence[int] | set[int] | None = None,
     ) -> None:
         if not stages:
             raise ValueError("BudgetScheduleReward requires at least one BudgetStage.")
         self.stages: list[BudgetStage] = list(stages)
         self.tokenizer = tokenizer
-        self.current_step: int = initial_step
-        self.current_stage: BudgetStage = self._resolve_stage(initial_step)
+        self.unconstrained: bool = bool(unconstrained)
+        self.max_completion_length: int | None = (
+            int(max_completion_length) if max_completion_length is not None else None
+        )
+        self.pad_token_id: int | None = (
+            int(pad_token_id) if pad_token_id is not None else None
+        )
+        self.eos_token_ids: set[int] | None = (
+            {int(x) for x in eos_token_ids} if eos_token_ids is not None else None
+        )
+        self.current_step: int = int(initial_step)
+        self.current_stage: BudgetStage = self._resolve_stage(self.current_step)
         self.last_infos: list[dict[str, Any]] = []
+        self._history: list[dict[str, Any]] = []
 
     def _resolve_stage(self, step: int) -> BudgetStage:
         if step < 0:
@@ -295,11 +333,57 @@ class BudgetScheduleReward:
             return self.stages[-1]
         return self.stages[0]
 
+    def resolve_lam(self, stage: BudgetStage | None = None) -> float:
+        """Return effective penalty slope for a stage (dynamic ramp when unconstrained=False)."""
+        active = self.current_stage if stage is None else stage
+        if self.unconstrained:
+            return 0.0
+        max_len = (
+            self.max_completion_length
+            if self.max_completion_length is not None
+            else active.max_completion_length
+        )
+        if active.lam is None:
+            return compute_ramp_lam(active.budget_tokens, max_len)
+        default_stage_slope = compute_ramp_lam(
+            active.budget_tokens, active.max_completion_length
+        )
+        if (
+            self.max_completion_length is not None
+            and abs(float(active.lam) - default_stage_slope) < 1e-12
+        ):
+            return compute_ramp_lam(active.budget_tokens, max_len)
+        return float(active.lam)
+
+    @property
+    def current_budget(self) -> int:
+        return int(self.current_stage.budget_tokens)
+
+    @property
+    def current_lam(self) -> float:
+        return self.resolve_lam(self.current_stage)
+
+    @property
+    def current_phase(self) -> str:
+        return self.current_stage.name
+
+    @property
+    def current_max_completion_length(self) -> int:
+        if self.max_completion_length is not None:
+            return self.max_completion_length
+        return int(self.current_stage.max_completion_length)
+
     def update_step(self, step: int) -> BudgetStage:
         """Advance curriculum state to the stage matching global_step."""
-        self.current_step = step
-        self.current_stage = self._resolve_stage(step)
+        self.current_step = int(step)
+        self.current_stage = self._resolve_stage(self.current_step)
         return self.current_stage
+
+    def consume_history(self) -> list[dict[str, Any]]:
+        """Return and clear rollout records accumulated since the previous call."""
+        records = self._history
+        self._history = []
+        return records
 
     def __call__(
         self,
@@ -307,6 +391,8 @@ class BudgetScheduleReward:
         ground_truth: Sequence[str],
         task: Sequence[str] | str = "nhop",
         rg_entry: Sequence[dict[str, Any] | None] | None = None,
+        rg_entry_json: Sequence[str | None] | None = None,
+        prompt_id: Sequence[str | None] | None = None,
         completion_ids: Sequence[Sequence[int]] | None = None,
         **kwargs: Any,
     ) -> list[float]:
@@ -316,46 +402,132 @@ class BudgetScheduleReward:
                 f"ground_truth length ({len(ground_truth)}) != completions length ({n})."
             )
         tasks = [task] * n if isinstance(task, str) else list(task)
-        entries = [None] * n if rg_entry is None else list(rg_entry)
+        if rg_entry is not None:
+            entries: list[dict[str, Any] | None] = list(rg_entry)
+        elif rg_entry_json is not None:
+            entries = [
+                json.loads(raw) if raw else None for raw in rg_entry_json
+            ]
+        else:
+            entries = [None] * n
+        prompt_ids: list[str | None] = (
+            list(prompt_id) if prompt_id is not None else [None] * n
+        )
+
         stage = self.current_stage
+        budget_tokens = int(stage.budget_tokens)
+        lam = self.resolve_lam(stage)
 
         rewards: list[float] = []
         infos: list[dict[str, Any]] = []
         for idx in range(n):
             text = _completion_to_text(completions[idx])
-            tok_ids = completion_ids[idx] if completion_ids is not None else None
+            tok_ids: Sequence[int] | None = None
+            if completion_ids is not None:
+                raw_ids = completion_ids[idx]
+                if self.eos_token_ids is not None or self.pad_token_id is not None:
+                    tok_ids = _trim_completion_ids(
+                        raw_ids,
+                        eos_token_ids=self.eos_token_ids,
+                        pad_token_id=self.pad_token_id,
+                    )
+                else:
+                    tok_ids = raw_ids
             tok_count = count_tokens(text, tokenizer=self.tokenizer, token_ids=tok_ids)
             reward, info = compute_reward(
                 text=text,
                 ground_truth=ground_truth[idx],
                 token_count=tok_count,
-                budget_tokens=stage.budget_tokens,
-                lam=stage.lam,
+                budget_tokens=budget_tokens,
+                lam=lam,
                 task=tasks[idx],
                 rg_entry=entries[idx],
             )
+            enriched = {
+                **info,
+                "reward": reward,
+                "ground_truth": ground_truth[idx],
+                "prompt_id": prompt_ids[idx],
+                "raw_text": text,
+                "budget_tokens": budget_tokens,
+                "lam": lam,
+                "phase": stage.name,
+            }
             rewards.append(reward)
-            infos.append(info)
+            infos.append(enriched)
 
         self.last_infos = infos
+        self._history.extend(infos)
         return rewards
 
 
-try:
-    from transformers import TrainerCallback as _TrainerCallbackBase  # type: ignore[import-not-found]
-except ImportError:
-    _TrainerCallbackBase = object
+class _NoOpTrainerCallback:
+    """Pure-Python TrainerCallback-compatible base class (zero top-level transformers import)."""
+
+    def on_init_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_epoch_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_epoch_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_step_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_substep_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_pre_optimizer_step(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_optimizer_step(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_evaluate(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_predict(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_log(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
+
+    def on_prediction_step(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        return control
 
 
-class BudgetCurriculumCallback(_TrainerCallbackBase):  # type: ignore[misc,valid-type]
-    """TrainerCallback that updates BudgetScheduleReward (and max_completion_length)."""
+class BudgetCurriculumCallback(_NoOpTrainerCallback):
+    """Callback that keeps BudgetScheduleReward (and args.max_completion_length) in sync."""
 
     def __init__(self, reward_fn: BudgetScheduleReward) -> None:
         self.reward_fn = reward_fn
 
-    def on_step_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+    def _sync(self, args: Any, state: Any) -> None:
         step = int(getattr(state, "global_step", 0))
         stage = self.reward_fn.update_step(step)
         if args is not None and hasattr(args, "max_completion_length"):
             args.max_completion_length = stage.max_completion_length
+            if stage.lam is None or self.reward_fn.max_completion_length is not None:
+                self.reward_fn.max_completion_length = int(args.max_completion_length)
+
+    def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        self._sync(args, state)
+        return control
+
+    def on_step_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        self._sync(args, state)
         return control

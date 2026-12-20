@@ -327,3 +327,103 @@ def test_count_tokens_requires_tokenizer_or_ids() -> None:
     assert count_tokens("ignored text", token_ids=[1, 2, 3]) == 3
     with pytest.raises(ValueError):
         count_tokens("no tokenizer provided")
+
+
+def test_dynamic_ramp_prevents_saturation_on_240_to_330_tokens() -> None:
+    """Regression: [240, 260, 290, 330]-token correct rollouts MUST yield rwd_std > 0."""
+    import numpy as np
+    from src.config import compute_ramp_lam, default_budget_curriculum
+    from src.rewards import BudgetScheduleReward
+
+    stages = default_budget_curriculum(unconstrained=False, max_completion_length=384)
+    assert [(s.budget_tokens, s.max_completion_length) for s in stages] == [
+        (220, 384),
+        (100, 384),
+        (25, 384),
+    ]
+
+    token_lengths = [240, 260, 290, 330]
+    completions = ["\\boxed{B8}"] * len(token_lengths)
+    ground_truths = ["B8"] * len(token_lengths)
+
+    for stage in stages:
+        expected_lam = compute_ramp_lam(stage.budget_tokens, 384)
+        assert stage.lam == pytest.approx(expected_lam)
+
+        reward_fn = BudgetScheduleReward(
+            stages=stages,
+            initial_step=stage.start_step,
+            unconstrained=False,
+            max_completion_length=384,
+        )
+        rewards = reward_fn(
+            completions=completions,
+            ground_truth=ground_truths,
+            task="nhop",
+            completion_ids=[[1] * n for n in token_lengths],
+        )
+        # Strictly decreasing inside (0.5, 1.0) with positive reward std
+        assert all(0.5 < r < 1.0 for r in rewards), f"{stage.name}: {rewards}"
+        assert rewards == sorted(rewards, reverse=True)
+        assert len(set(round(r, 9) for r in rewards)) == 4
+        assert float(np.std(rewards)) > 0.0, f"{stage.name}: rwd_std == 0"
+
+        # Boundary checks: <= budget => 1.0; == max_completion_length => 0.5
+        r_at_budget = compute_reward(
+            "\\boxed{B8}", "B8", stage.budget_tokens, stage.budget_tokens, expected_lam
+        )[0]
+        r_at_max = compute_reward(
+            "\\boxed{B8}", "B8", 384, stage.budget_tokens, expected_lam
+        )[0]
+        r_wrong = compute_reward(
+            "\\boxed{Z9}", "B8", 1, stage.budget_tokens, expected_lam
+        )[0]
+        r_invalid = compute_reward(
+            "no box", "B8", 0, stage.budget_tokens, expected_lam
+        )[0]
+        assert r_at_budget == pytest.approx(1.0)
+        assert r_at_max == pytest.approx(0.5)
+        assert r_wrong == pytest.approx(0.1)
+        assert r_invalid == pytest.approx(0.0)
+        assert r_at_max > r_wrong > r_invalid
+
+    # Unconstrained mode keeps lam=0.0 across all stages
+    unconstrained_fn = BudgetScheduleReward(
+        stages=stages,
+        initial_step=120,
+        unconstrained=True,
+        max_completion_length=384,
+    )
+    assert unconstrained_fn.current_lam == pytest.approx(0.0)
+    u_rewards = unconstrained_fn(
+        completions=completions,
+        ground_truth=ground_truths,
+        task="nhop",
+        completion_ids=[[1] * n for n in token_lengths],
+    )
+    assert u_rewards == [pytest.approx(1.0)] * 4
+
+
+def test_dynamic_ramp_when_stage_lam_is_none() -> None:
+    """BudgetStage(lam=None) resolves dynamically to 0.5 / max(1, max_len - budget)."""
+    from src.config import BudgetStage
+    from src.rewards import BudgetScheduleReward
+
+    stage = BudgetStage(
+        name="Dynamic",
+        start_step=0,
+        end_step=59,
+        budget_tokens=220,
+        lam=None,
+        max_completion_length=384,
+    )
+    reward_fn = BudgetScheduleReward(stages=[stage], unconstrained=False)
+    assert reward_fn.current_lam == pytest.approx(0.5 / (384 - 220))
+    # At 302 tokens (midpoint between 220 and 384), reward must be exactly 0.75
+    r_mid = reward_fn(
+        completions=["\\boxed{B8}"],
+        ground_truth=["B8"],
+        task="nhop",
+        completion_ids=[[1] * 302],
+    )[0]
+    assert r_mid == pytest.approx(0.75)
