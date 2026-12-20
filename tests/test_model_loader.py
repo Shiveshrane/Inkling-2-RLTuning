@@ -289,14 +289,18 @@ def test_load_model_and_tokenizer_uses_fastmodel_strict_rules(
     assert peft_kwargs["lora_alpha"] == 32
     assert peft_kwargs["lora_dropout"] == 0.0
     assert peft_kwargs["target_modules"] == list(DEFAULT_LORA_TARGET_MODULES)
+    assert peft_kwargs["target_modules"] == ["q_proj", "k_proj", "v_proj", "o_proj"]
     assert peft_kwargs["finetune_vision_layers"] is False
     assert peft_kwargs["finetune_language_layers"] is True
+    assert peft_kwargs["finetune_mlp_modules"] is False
 
     # Also test load_model_from_config
     cfg = RunConfig.from_preset("R1_nhop_L1_squeezed")
     model2, _ = load_model_from_config(cfg, apply_lora=True, max_seq_length=1024)
     assert get_num_loops(model2) == 1
     assert calls["from_pretrained"][1]["max_seq_length"] == 1024
+    assert calls["get_peft_model"][1]["target_modules"] == ["q_proj", "k_proj", "v_proj", "o_proj"]
+    assert calls["get_peft_model"][1]["finetune_mlp_modules"] is False
 
     # Static source & AST guard: no FastLanguageModel, no dtype/fp16/bf16 kwargs
     src_path = REPO_ROOT / "src" / "model_loader.py"

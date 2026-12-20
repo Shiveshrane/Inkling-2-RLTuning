@@ -217,12 +217,16 @@ def test_build_grpo_config_kwargs_a100_40gb_safe(tmp_path: Path) -> None:
     cfg = RunConfig.from_preset("R2_nhop_L3_squeezed")
     kwargs = build_grpo_config_kwargs(cfg, tmp_path / "ckpts", pad_token_id=199999)
     assert kwargs["per_device_train_batch_size"] == 2
-    assert kwargs["gradient_accumulation_steps"] == 4
+    assert kwargs["gradient_accumulation_steps"] == 2
     assert kwargs["num_generations"] == 4
     assert kwargs["max_completion_length"] == 384
     assert kwargs["learning_rate"] == pytest.approx(5e-6)
     assert kwargs["beta"] == pytest.approx(0.04)
+    assert kwargs["warmup_steps"] == 9
+    assert "warmup_ratio" not in kwargs
+    assert "max_prompt_length" not in kwargs
     assert kwargs["use_vllm"] is False
+    assert kwargs["vllm_importance_sampling_correction"] is False
     assert kwargs["remove_unused_columns"] is False
     assert kwargs["generation_kwargs"]["eos_token_id"] == [200006]
     assert kwargs["generation_kwargs"]["pad_token_id"] == 199999
@@ -338,6 +342,7 @@ def test_monitor_callback_audit_metrics_samples_and_adapters(tmp_path: Path, cap
     out = capsys.readouterr().out
     assert "Step-1 10-Sample Eyeball Audit" in out
     assert "p_0" in out and "val_0" in out
+    assert "[step    1/10]" in out
 
     # Step 10 emits metrics.jsonl, 5 val samples in samples.jsonl, and adapters/step_0010/
     for step in range(2, 11):
@@ -351,6 +356,10 @@ def test_monitor_callback_audit_metrics_samples_and_adapters(tmp_path: Path, cap
         )
         cb.on_log(None, SimpleNamespace(global_step=step), None, logs={"loss": 0.05})
         cb.on_step_end(None, SimpleNamespace(global_step=step), None, model=model)
+
+    step_out = capsys.readouterr().out
+    assert "[step    2/10]" in step_out
+    assert "[step   10/10]" in step_out
 
     metrics = JsonlLogger(paths["metrics_path"]).read_all()
     assert len(metrics) == 1

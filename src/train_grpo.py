@@ -348,16 +348,21 @@ def build_grpo_config_kwargs(
     if pad_token_id is not None:
         gen_kwargs["pad_token_id"] = int(pad_token_id)
 
+    warmup_steps = (
+        max(1, int(round(float(cfg.warmup_ratio) * int(cfg.max_steps))))
+        if float(cfg.warmup_ratio) > 0.0 and int(cfg.max_steps) > 0
+        else 0
+    )
+
     kwargs: dict[str, Any] = {
         "output_dir": str(output_dir),
         "per_device_train_batch_size": int(cfg.per_device_train_batch_size),
         "gradient_accumulation_steps": int(cfg.gradient_accumulation_steps),
         "num_generations": int(cfg.num_generations),
         "max_completion_length": int(cfg.max_completion_length),
-        "max_prompt_length": 512,
         "learning_rate": float(cfg.learning_rate),
         "lr_scheduler_type": str(cfg.lr_scheduler_type),
-        "warmup_ratio": float(cfg.warmup_ratio),
+        "warmup_steps": warmup_steps,
         "beta": float(cfg.beta),
         "temperature": float(cfg.temperature),
         "max_steps": int(cfg.max_steps),
@@ -370,6 +375,7 @@ def build_grpo_config_kwargs(
         "data_seed": int(cfg.seed),
         "remove_unused_columns": False,
         "use_vllm": False,
+        "vllm_importance_sampling_correction": False,
         "optim": "paged_adamw_8bit",
         "generation_kwargs": gen_kwargs,
     }
@@ -474,13 +480,15 @@ def _generate_greedy_single(
 
     outputs: list[tuple[str, int]] = []
     ctx = torch_mod.inference_mode() if torch_mod is not None else nullcontext()
+    batch_size = 4
     try:
         with ctx:
-            for prompt in formatted_prompts:
+            for start in range(0, len(formatted_prompts), batch_size):
+                batch_prompts = list(formatted_prompts[start : start + batch_size])
                 tok_kwargs: dict[str, Any] = {"padding": True}
                 if use_torch:
                     tok_kwargs["return_tensors"] = "pt"
-                encoded = text_tok([prompt], **tok_kwargs)
+                encoded = text_tok(batch_prompts, **tok_kwargs)
                 input_ids = encoded["input_ids"]
                 attention_mask = encoded.get("attention_mask")
                 if use_torch and device is not None:
@@ -511,14 +519,15 @@ def _generate_greedy_single(
                 if use_cuda:
                     torch_mod.cuda.synchronize()
 
-                full_seq = _to_id_list(out_ids[0])
-                gen_ids = _trim_generated_ids(
-                    full_seq[prompt_len:],
-                    eos_ids=eos_set,
-                    pad_token_id=pad_token_id,
-                )
-                decoded = str(text_tok.decode(gen_ids, skip_special_tokens=True))
-                outputs.append((decoded, len(gen_ids)))
+                for row_idx in range(len(batch_prompts)):
+                    full_seq = _to_id_list(out_ids[row_idx])
+                    gen_ids = _trim_generated_ids(
+                        full_seq[prompt_len:],
+                        eos_ids=eos_set,
+                        pad_token_id=pad_token_id,
+                    )
+                    decoded = str(text_tok.decode(gen_ids, skip_special_tokens=True))
+                    outputs.append((decoded, len(gen_ids)))
     finally:
         if hasattr(text_tok, "padding_side"):
             try:
@@ -868,6 +877,7 @@ class GrpoTrainingMonitorCallback(_NoOpTrainerCallback):
         **kwargs: Any,
     ) -> Any:
         step = int(getattr(state, "global_step", 0))
+        elapsed = 0.0
         if self._step_t0 is not None:
             elapsed = time.perf_counter() - self._step_t0
             self._window_step_secs.append(elapsed)
@@ -881,8 +891,28 @@ class GrpoTrainingMonitorCallback(_NoOpTrainerCallback):
         if not self._did_step1_audit and step >= 1:
             self._run_step1_audit(model, fresh)
 
-        if step > 0 and self.cfg.log_steps > 0 and step % self.cfg.log_steps == 0:
+        will_emit_metrics = (
+            step > 0 and self.cfg.log_steps > 0 and step % self.cfg.log_steps == 0
+        )
+        if will_emit_metrics:
             self._emit_metrics(step)
+        elif self.verbose and step > 0:
+            stage = self.reward_fn.current_stage
+            peak_vram_gib = _get_peak_vram_gib()
+            if fresh:
+                rwds = [float(r["reward"]) for r in fresh]
+                r_mean = float(np.mean(rwds))
+                r_std = compute_group_reward_std(rwds, self.cfg.num_generations)
+                acc = float(np.mean([1.0 if r["correct"] else 0.0 for r in fresh]))
+                toks = float(np.mean([float(r["token_count"]) for r in fresh]))
+            else:
+                r_mean = r_std = acc = toks = 0.0
+            print(
+                f"[step {step:>4}/{self.cfg.max_steps}] {stage.name} "
+                f"wall={elapsed:.1f}s | rwd={r_mean:.3f} rwd_std={r_std:.3f} "
+                f"acc={acc:.1%} tok={toks:.1f} | vram={peak_vram_gib:.2f}GiB",
+                flush=True,
+            )
 
         if (
             step > 0
@@ -1046,10 +1076,12 @@ def run_grpo_training(
         print(
             f"[train_grpo] run_id={cfg.run_id} | task={cfg.task} | L={active_loops} | "
             f"unconstrained={cfg.unconstrained} | resume={resume} (step={resumed_from_step}) | "
-            f"max_steps={cfg.max_steps} | train_n={len(formatted_train)} | "
-            f"val_n={len(formatted_val)} | depths={cfg.train_depths} | "
-            f"stage={active_stage.name} (budget={active_stage.budget_tokens}, "
-            f"lam={reward_fn.current_lam:.5f}) | eos={eos_ids} | pad={pad_token_id}",
+            f"max_steps={cfg.max_steps} | bs={cfg.per_device_train_batch_size}x{cfg.gradient_accumulation_steps} "
+            f"(G={cfg.num_generations}) | lora={cfg.lora_target_modules} | "
+            f"train_n={len(formatted_train)} | val_n={len(formatted_val)} | "
+            f"depths={cfg.train_depths} | stage={active_stage.name} "
+            f"(budget={active_stage.budget_tokens}, lam={reward_fn.current_lam:.5f}) | "
+            f"eos={eos_ids} | pad={pad_token_id}",
             flush=True,
         )
 

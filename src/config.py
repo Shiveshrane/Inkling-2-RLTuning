@@ -184,17 +184,20 @@ class RunConfig:
     reasoning_effort: str = "low"
     eos_token_ids: list[int] = field(default_factory=lambda: [200006])
 
-    # QLoRA defaults (AGENTS.md §4.4)
+    # QLoRA defaults (attention-only to avoid 128-expert MoE gradient offloading)
     load_in_4bit: bool = True
     lora_r: int = 16
     lora_alpha: int = 32
     lora_dropout: float = 0.0
+    lora_target_modules: list[str] = field(
+        default_factory=lambda: ["q_proj", "k_proj", "v_proj", "o_proj"]
+    )
     use_gradient_checkpointing: str = "unsloth"
 
-    # GRPO defaults (A100 40 GB safe)
+    # GRPO defaults (A100 40 GB fast & safe: 1 prompt x 4 generations per step)
     num_generations: int = 4
     per_device_train_batch_size: int = 2
-    gradient_accumulation_steps: int = 4
+    gradient_accumulation_steps: int = 2
     max_completion_length: int = 384
     learning_rate: float = 5e-6
     lr_scheduler_type: str = "cosine"

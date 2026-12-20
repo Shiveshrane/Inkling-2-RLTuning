@@ -35,14 +35,15 @@ from typing import Any
 from src.config import RunConfig
 
 DEFAULT_MODEL_NAME = "thinkingmachines/TML-d24-varloop-research"
-DEFAULT_LORA_TARGET_MODULES: tuple[str, ...] = (
+ATTENTION_LORA_TARGET_MODULES: tuple[str, ...] = (
     "q_proj",
     "k_proj",
     "v_proj",
     "o_proj",
-    "gate_proj",
-    "up_proj",
-    "down_proj",
+)
+DEFAULT_LORA_TARGET_MODULES: tuple[str, ...] = ATTENTION_LORA_TARGET_MODULES
+_MLP_LORA_MODULE_NAMES: frozenset[str] = frozenset(
+    {"gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"}
 )
 
 _WRAPPER_ATTRS: tuple[str, ...] = ("base_model", "model", "language_model", "text_model")
@@ -452,17 +453,19 @@ def load_model_and_tokenizer(
     )
 
     if apply_lora:
+        target_list = list(lora_target_modules)
+        finetune_mlp = any(mod in _MLP_LORA_MODULE_NAMES for mod in target_list)
         model = FastModel.get_peft_model(
             model,
             r=lora_r,
-            target_modules=list(lora_target_modules),
+            target_modules=target_list,
             lora_alpha=lora_alpha,
             lora_dropout=lora_dropout,
             bias="none",
             finetune_vision_layers=False,
             finetune_language_layers=True,
             finetune_attention_modules=True,
-            finetune_mlp_modules=True,
+            finetune_mlp_modules=finetune_mlp,
             use_gradient_checkpointing=use_gradient_checkpointing,
             random_state=seed,
         )
@@ -490,6 +493,7 @@ def load_model_from_config(
         lora_r=cfg.lora_r,
         lora_alpha=cfg.lora_alpha,
         lora_dropout=cfg.lora_dropout,
+        lora_target_modules=cfg.lora_target_modules,
         use_gradient_checkpointing=cfg.use_gradient_checkpointing,
         seed=cfg.seed,
     )

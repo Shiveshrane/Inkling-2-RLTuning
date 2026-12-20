@@ -81,7 +81,8 @@ def test_all_six_presets_valid() -> None:
     assert r0.stage_for_step(179).lam == 0.0
     assert r0.train_depths == [6, 8, 10, 12]
     assert r0.per_device_train_batch_size == 2
-    assert r0.gradient_accumulation_steps == 4
+    assert r0.gradient_accumulation_steps == 2
+    assert r0.lora_target_modules == ["q_proj", "k_proj", "v_proj", "o_proj"]
     assert r0.num_generations == 4
     assert r0.max_completion_length == 384
     assert r0.beta == pytest.approx(0.04)
