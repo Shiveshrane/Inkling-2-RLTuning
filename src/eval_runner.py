@@ -10,6 +10,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import nullcontext
 import gc
+import inspect
 import math
 from pathlib import Path
 import time
@@ -25,8 +26,12 @@ from src.logging_utils import (
     seed_everything,
 )
 from src.model_loader import get_num_loops, get_text_tokenizer, set_num_loops
-from src.rewards import compute_reward, count_tokens, extract_boxed, verify_answer
+from src.rewards import compute_reward, extract_boxed, verify_answer
 from src.tasks import load_jsonl
+
+INKLING_PAD_TOKEN_ID: int = 199999
+EXCLUDED_EOS_TOKEN_IDS: frozenset[int] = frozenset({200010})  # <|end_message|>
+MAX_CONCURRENT_SAMPLE_SEQUENCES: int = 8
 
 
 def _get_torch() -> Any | None:
@@ -73,7 +78,7 @@ def _get_model_device(model: Any) -> Any | None:
 
 
 def _resolve_eos_token_ids(tokenizer: Any, text_tok: Any, model: Any) -> list[int]:
-    """Collect all EOS token IDs from tokenizer, processor, generation_config, and config."""
+    """Collect EOS token IDs from tokenizer, processor, and configs, excluding 200010."""
     candidates: list[Any] = [
         getattr(text_tok, "eos_token_id", None),
         getattr(tokenizer, "eos_token_id", None),
@@ -91,11 +96,16 @@ def _resolve_eos_token_ids(tokenizer: Any, text_tok: Any, model: Any) -> list[in
     eos_ids: list[int] = []
     for raw in candidates:
         if isinstance(raw, int) and not isinstance(raw, bool):
-            if raw not in eos_ids:
+            if raw not in EXCLUDED_EOS_TOKEN_IDS and raw not in eos_ids:
                 eos_ids.append(raw)
         elif isinstance(raw, (list, tuple)):
             for item in raw:
-                if isinstance(item, int) and not isinstance(item, bool) and item not in eos_ids:
+                if (
+                    isinstance(item, int)
+                    and not isinstance(item, bool)
+                    and item not in EXCLUDED_EOS_TOKEN_IDS
+                    and item not in eos_ids
+                ):
                     eos_ids.append(item)
     return eos_ids
 
@@ -112,26 +122,58 @@ def _resolve_chat_template_owner(tokenizer: Any, text_tok: Any) -> Any | None:
     return None
 
 
-def _ensure_pad_token_id(text_tok: Any, eos_ids: list[int]) -> int | None:
-    """Return pad_token_id, falling back to first EOS token ID if unset."""
+def _ensure_pad_token_id(text_tok: Any, eos_ids: list[int]) -> int:
+    """Return pad_token_id, falling back to 199999 (if in vocab) or first EOS token ID."""
     pad_id = getattr(text_tok, "pad_token_id", None)
     if isinstance(pad_id, int) and not isinstance(pad_id, bool):
         return pad_id
-    if eos_ids:
+
+    vocab_size = getattr(text_tok, "vocab_size", None)
+    has_inkling_pad = (
+        INKLING_PAD_TOKEN_ID in eos_ids
+        or (isinstance(vocab_size, int) and not isinstance(vocab_size, bool) and vocab_size > INKLING_PAD_TOKEN_ID)
+    )
+    if has_inkling_pad:
+        fallback_id = INKLING_PAD_TOKEN_ID
+    elif eos_ids:
         fallback_id = eos_ids[0]
-        try:
-            text_tok.pad_token_id = fallback_id
-        except (AttributeError, TypeError):
-            pass
-        if getattr(text_tok, "pad_token", None) is None:
-            eos_tok = getattr(text_tok, "eos_token", None)
-            if eos_tok is not None:
-                try:
-                    text_tok.pad_token = eos_tok
-                except (AttributeError, TypeError):
-                    pass
-        return fallback_id
-    return None
+    else:
+        fallback_id = INKLING_PAD_TOKEN_ID
+
+    try:
+        text_tok.pad_token_id = fallback_id
+    except (AttributeError, TypeError):
+        pass
+    if getattr(text_tok, "pad_token", None) is None:
+        pad_tok: Any = None
+        convert_fn = getattr(text_tok, "convert_ids_to_tokens", None)
+        if callable(convert_fn):
+            try:
+                pad_tok = convert_fn(fallback_id)
+            except Exception:
+                pad_tok = None
+        if pad_tok is None and eos_ids and fallback_id == eos_ids[0]:
+            pad_tok = getattr(text_tok, "eos_token", None)
+        if pad_tok is not None:
+            try:
+                text_tok.pad_token = pad_tok
+            except (AttributeError, TypeError):
+                pass
+    return fallback_id
+
+
+def _apply_chat_template_accepts_reasoning_effort(apply_fn: Any) -> bool:
+    """Return True if apply_chat_template accepts reasoning_effort or **kwargs."""
+    try:
+        sig = inspect.signature(apply_fn)
+    except (TypeError, ValueError):
+        return True
+    for name, param in sig.parameters.items():
+        if name == "reasoning_effort":
+            return True
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
 
 
 def _format_prompt(
@@ -139,18 +181,31 @@ def _format_prompt(
     tokenizer: Any,
     text_tok: Any,
     use_chat_template: bool,
+    reasoning_effort: str | None = "low",
 ) -> str:
     prompt = str(row["prompt"])
     if use_chat_template:
         owner = _resolve_chat_template_owner(tokenizer, text_tok)
         if owner is not None:
-            return str(
-                owner.apply_chat_template(
-                    [{"role": "user", "content": prompt}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-            )
+            messages = [{"role": "user", "content": prompt}]
+            base_kwargs: dict[str, Any] = {
+                "tokenize": False,
+                "add_generation_prompt": True,
+            }
+            if reasoning_effort is not None and _apply_chat_template_accepts_reasoning_effort(
+                owner.apply_chat_template
+            ):
+                try:
+                    return str(
+                        owner.apply_chat_template(
+                            messages,
+                            reasoning_effort=reasoning_effort,
+                            **base_kwargs,
+                        )
+                    )
+                except TypeError:
+                    pass
+            return str(owner.apply_chat_template(messages, **base_kwargs))
     return prompt
 
 
@@ -178,6 +233,8 @@ def _trim_generated_ids(
             break
         trimmed.append(tok_id)
     if pad_token_id is not None:
+        while trimmed and trimmed[0] == pad_token_id:
+            trimmed.pop(0)
         while trimmed and trimmed[-1] == pad_token_id:
             trimmed.pop()
     return trimmed
@@ -381,6 +438,36 @@ def format_summary_table(
     return "\n".join(lines)
 
 
+def format_kv_latency_check(
+    metrics_rows: Sequence[dict[str, Any]],
+    loop_counts: Sequence[int] = (1, 3, 5),
+) -> str:
+    """Format a 1-line KV-cache decode latency comparison across loop counts."""
+    by_loop: dict[int, list[float]] = defaultdict(list)
+    for row in metrics_rows:
+        if "num_loops" in row and "ms_per_token" in row:
+            by_loop[int(row["num_loops"])].append(float(row["ms_per_token"]))
+
+    ordered_loops = [int(L) for L in loop_counts]
+    means: dict[int, float] = {
+        L: float(np.mean(by_loop[L])) for L in ordered_loops if by_loop.get(L)
+    }
+    parts = [
+        f"L={L} {means[L]:.1f} ms/tok" if L in means else f"L={L} N/A"
+        for L in ordered_loops
+    ]
+    expr = " < ".join(f"ms/tok(L={L})" for L in ordered_loops)
+    if all(L in means for L in ordered_loops) and len(ordered_loops) >= 2:
+        is_monotonic = all(
+            means[ordered_loops[i]] < means[ordered_loops[i + 1]]
+            for i in range(len(ordered_loops) - 1)
+        )
+        verdict = "PASS" if is_monotonic else "FAIL"
+    else:
+        verdict = "INCOMPLETE"
+    return f"KV-cache decode latency: {' | '.join(parts)} | {expr}: {verdict}"
+
+
 def _generate_grouped(
     model: Any,
     text_tok: Any,
@@ -477,7 +564,7 @@ def _generate_grouped(
                             pad_token_id=pad_token_id,
                         )
                         decoded = str(text_tok.decode(gen_ids, skip_special_tokens=True))
-                        exact_count = count_tokens(decoded, tokenizer=text_tok)
+                        exact_count = len(gen_ids)
                         seq_texts.append(decoded)
                         seq_counts.append(exact_count)
                     all_texts.append(seq_texts)
@@ -501,10 +588,14 @@ def evaluate_depth_group(
     config: EvalConfig,
     samples_per_depth: int = 3,
     use_chat_template: bool = True,
+    eval_batch_size: int = 4,
+    reasoning_effort: str | None = "low",
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Evaluate a single (num_loops, depth) group for pass@1, pass@k, tokens, latency, VRAM."""
     if not rows:
         raise ValueError("evaluate_depth_group received an empty rows sequence.")
+    if eval_batch_size < 1:
+        raise ValueError(f"eval_batch_size must be >= 1, got {eval_batch_size}.")
 
     torch_mod = _get_torch()
     use_cuda = _is_cuda_available(torch_mod)
@@ -517,15 +608,24 @@ def evaluate_depth_group(
     set_num_loops(model, num_loops)
     depth = int(rows[0]["depth"])
     task = str(rows[0].get("task", config.task))
-    prompts = [_format_prompt(row, tokenizer, text_tok, use_chat_template) for row in rows]
+    prompts = [
+        _format_prompt(
+            row,
+            tokenizer,
+            text_tok,
+            use_chat_template,
+            reasoning_effort=reasoning_effort,
+        )
+        for row in rows
+    ]
 
     if use_cuda:
         reset_stats = getattr(torch_mod.cuda, "reset_peak_memory_stats", None)
         if callable(reset_stats):
             reset_stats()
 
-    # Greedy pass@1
-    greedy_batch_size = max(1, int(config.batch_size))
+    # Greedy pass@1 (batched up to eval_batch_size prompts per generate call)
+    greedy_batch_size = max(1, int(eval_batch_size))
     greedy_texts, greedy_counts, greedy_ms = _generate_grouped(
         model,
         text_tok,
@@ -542,9 +642,12 @@ def evaluate_depth_group(
         use_cuda=use_cuda,
     )
 
-    # Sampled pass@k (40 GB A100-safe: cap concurrent sequences to <= max(batch_size, pass_k))
+    # Sampled pass@k (24 GB L4-safe: cap concurrent sequences so batch_prompts * k <= 8)
     pass_k = int(config.pass_k)
-    sample_prompt_batch_size = max(1, int(config.batch_size) // max(1, pass_k))
+    sample_prompt_batch_size = max(
+        1,
+        min(greedy_batch_size, MAX_CONCURRENT_SAMPLE_SEQUENCES // max(1, pass_k)),
+    )
     sample_texts, sample_counts, sample_ms = _generate_grouped(
         model,
         text_tok,
@@ -696,6 +799,7 @@ def evaluate_depth_group(
         "mean_group_reward_std": float(np.mean(std_arr)),
         "nonzero_variance_rate": float(np.mean(std_arr > 0.0)),
         "peak_vram_gb": peak_vram_gb,
+        "reasoning_effort": reasoning_effort,
     }
     if pass_k == 4:
         metrics_row["pass_at_4"] = pass_at_k_val
@@ -709,9 +813,12 @@ def run_baseline_eval(
     config: EvalConfig | None = None,
     *,
     rows: Sequence[dict[str, Any]] | None = None,
+    depths: Sequence[int] | None = None,
     max_per_depth: int | None = None,
     samples_per_depth: int = 3,
     use_chat_template: bool = True,
+    eval_batch_size: int = 4,
+    reasoning_effort: str | None = "low",
     resume: bool = False,
     print_summary: bool = True,
     verbose: bool = True,
@@ -719,10 +826,12 @@ def run_baseline_eval(
     """Run zero-shot baseline sweep across ``config.eval_loops`` and depths.
 
     Streams metrics and sample transcripts atomically to ``runs/<run_id>/``,
-    clears CUDA cache between loop sweeps, restores the model's initial loop
-    count, and evaluates the Phase 3 SFT decision gate.
+    clears CUDA cache between ``(L, depth)`` groups, restores the model's
+    initial loop count, and evaluates the Phase 3 SFT decision gate.
     """
     cfg = config if config is not None else EvalConfig()
+    if eval_batch_size < 1:
+        raise ValueError(f"eval_batch_size must be >= 1, got {eval_batch_size}.")
     seed_everything(cfg.seed)
 
     paths = prepare_run_dir(cfg.run_id, runs_root=cfg.runs_root)
@@ -733,11 +842,19 @@ def run_baseline_eval(
     for row in dataset_rows:
         grouped_rows[int(row["depth"])].append(row)
 
-    depths = sorted(grouped_rows.keys())
+    selected_depths = sorted(grouped_rows.keys())
+    if depths is not None:
+        requested = {int(d) for d in depths}
+        selected_depths = [d for d in selected_depths if d in requested]
+        if not selected_depths:
+            raise ValueError(
+                f"No dataset rows matched requested depths={sorted(requested)} "
+                f"(available: {sorted(grouped_rows.keys())})."
+            )
     if max_per_depth is not None:
         if max_per_depth < 1:
             raise ValueError(f"max_per_depth must be >= 1, got {max_per_depth}.")
-        for d in depths:
+        for d in selected_depths:
             grouped_rows[d] = grouped_rows[d][:max_per_depth]
 
     metrics_logger = JsonlLogger(paths["metrics_path"])
@@ -765,16 +882,18 @@ def run_baseline_eval(
     text_tok = get_text_tokenizer(tokenizer)
     has_chat_template = _resolve_chat_template_owner(tokenizer, text_tok) is not None
     eos_ids = _resolve_eos_token_ids(tokenizer, text_tok, model)
-    total_groups = len(cfg.eval_loops) * len(depths)
+    total_groups = len(cfg.eval_loops) * len(selected_depths)
     done_groups = 0
     sweep_t0 = time.perf_counter()
 
     if verbose:
         print(
             f"[eval_runner] run_id={cfg.run_id} | loops={list(cfg.eval_loops)} | "
-            f"depths={depths} | groups={total_groups} | "
+            f"depths={selected_depths} | groups={total_groups} | "
+            f"eval_batch_size={eval_batch_size} | "
             f"has_chat_template={has_chat_template} | "
             f"use_chat_template={use_chat_template} | "
+            f"reasoning_effort={reasoning_effort} | "
             f"eos_token_id={eos_ids}",
             flush=True,
         )
@@ -783,7 +902,7 @@ def run_baseline_eval(
         for num_loops in cfg.eval_loops:
             L = int(num_loops)
             set_num_loops(model, L)
-            for depth in depths:
+            for depth in selected_depths:
                 done_groups += 1
                 if (L, depth) in completed_pairs:
                     if verbose:
@@ -800,6 +919,8 @@ def run_baseline_eval(
                     config=cfg,
                     samples_per_depth=samples_per_depth,
                     use_chat_template=use_chat_template,
+                    eval_batch_size=eval_batch_size,
+                    reasoning_effort=reasoning_effort,
                 )
                 metrics_logger.append(metric_row)
                 for sample_row in sample_records:
@@ -824,7 +945,7 @@ def run_baseline_eval(
                         flush=True,
                     )
 
-            _clear_cuda_cache(torch_mod)
+                _clear_cuda_cache(torch_mod)
     finally:
         set_num_loops(model, initial_loops)
 
@@ -835,11 +956,13 @@ def run_baseline_eval(
         except ValueError:
             gate_result = None
 
+    kv_latency_check = format_kv_latency_check(all_metrics, cfg.eval_loops)
     summary_table = format_summary_table(all_metrics, gate_result)
     summary_payload: dict[str, Any] = {
         "config": cfg.to_dict(),
         "metrics": all_metrics,
         "sft_gate": gate_result,
+        "kv_latency_check": kv_latency_check,
     }
     atomic_write_json(paths["run_dir"] / "summary.json", summary_payload)
 
@@ -851,4 +974,5 @@ def run_baseline_eval(
         "metrics": all_metrics,
         "sft_gate": gate_result,
         "summary_table": summary_table,
+        "kv_latency_check": kv_latency_check,
     }

@@ -17,6 +17,7 @@ from src.config import EvalConfig
 from src.eval_runner import (
     compute_pass_at_k,
     evaluate_sft_gate,
+    format_kv_latency_check,
     format_summary_table,
     run_baseline_eval,
 )
@@ -80,9 +81,16 @@ class _SubtokenMockTokenizer:
         return ids
 
     def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
+        special_ids: set[int] = {0, 2}
+        if isinstance(self.pad_token_id, int):
+            special_ids.add(self.pad_token_id)
+        if isinstance(self.eos_token_id, int):
+            special_ids.add(self.eos_token_id)
+        elif isinstance(self.eos_token_id, (list, tuple)):
+            special_ids.update(int(x) for x in self.eos_token_id if isinstance(x, int))
         pieces: list[str] = []
         for tok_id in token_ids:
-            if skip_special_tokens and tok_id in (0, 2):
+            if skip_special_tokens and tok_id in special_ids:
                 continue
             token = self._id_to_text.get(tok_id, "")
             if token.startswith("##sub:"):
@@ -330,7 +338,7 @@ def test_run_baseline_eval_pass1_pass4_and_jsonl_logging(tmp_path: Path) -> None
         else:
             assert call["kwargs"]["temperature"] == pytest.approx(cfg.sample_temperature)
             assert call["num_return_sequences"] == 4
-            assert call["batch_prompts"] * call["num_return_sequences"] <= cfg.batch_size
+            assert call["batch_prompts"] * call["num_return_sequences"] <= 8
 
     metrics_rows = result["metrics"]
     assert len(metrics_rows) == 3 * 4  # 3 loop counts x 4 depths
@@ -372,6 +380,7 @@ def test_run_baseline_eval_pass1_pass4_and_jsonl_logging(tmp_path: Path) -> None
         if line.strip()
     ]
     assert len(disk_metrics) == 12
+    assert all(m["reasoning_effort"] == "low" for m in disk_metrics)
     assert len(disk_samples) == 24  # 3 loops x 4 depths x 2 samples/depth
     assert all(len(s["samples"]) == 4 for s in disk_samples)
 
@@ -453,18 +462,35 @@ def test_cuda_empty_cache_called_between_loop_sweeps(
     )
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
-    row = {
-        "id": "nhop_d04_00000",
-        "task": "nhop",
-        "depth": 4,
-        "prompt": "P",
-        "ground_truth": "A1",
-        "intermediate_states": ["S0", "A1"],
-        "rg_entry": None,
-    }
+    rows = [
+        {
+            "id": "nhop_d04_00000",
+            "task": "nhop",
+            "depth": 4,
+            "prompt": "P4",
+            "ground_truth": "A1",
+            "intermediate_states": ["S0", "A1"],
+            "rg_entry": None,
+        },
+        {
+            "id": "nhop_d08_00000",
+            "task": "nhop",
+            "depth": 8,
+            "prompt": "P8",
+            "ground_truth": "B2",
+            "intermediate_states": ["S0", "B2"],
+            "rg_entry": None,
+        },
+    ]
     tok = _SubtokenMockTokenizer(pad_token_id=0)
-    greedy_map = {(L, "P"): "\\boxed{A1}" for L in (1, 3, 5)}
-    sample_map = {(L, "P"): ["\\boxed{A1}"] * 4 for L in (1, 3, 5)}
+    greedy_map = {
+        **{(L, "P4"): "\\boxed{A1}" for L in (1, 3, 5)},
+        **{(L, "P8"): "\\boxed{B2}" for L in (1, 3, 5)},
+    }
+    sample_map = {
+        **{(L, "P4"): ["\\boxed{A1}"] * 4 for L in (1, 3, 5)},
+        **{(L, "P8"): ["\\boxed{B2}"] * 4 for L in (1, 3, 5)},
+    }
     model = _ScriptedLoopedMockModel(tok, greedy_map, sample_map, initial_loops=3)
 
     cfg = EvalConfig(
@@ -474,10 +500,10 @@ def test_cuda_empty_cache_called_between_loop_sweeps(
         batch_size=4,
         runs_root=str(tmp_path),
     )
-    res = run_baseline_eval(model, tok, cfg, rows=[row], print_summary=False)
+    res = run_baseline_eval(model, tok, cfg, rows=rows, print_summary=False)
 
-    assert empty_cache_calls == 3  # once after each loop sweep (L=1, 3, 5)
-    assert reset_calls == 3
+    assert empty_cache_calls == 6  # once after each (L, depth) group (3 loops x 2 depths)
+    assert reset_calls == 6
     assert all(m["peak_vram_gb"] == pytest.approx(18.5) for m in res["metrics"])
 
 
@@ -563,11 +589,17 @@ def test_baseline_eval_notebook_contract() -> None:
     assert "symlink_to" in cell1 or "os.symlink" in cell1
     assert "unsloth" in cell1 and "transformers==5.24.0" in cell1
 
-    # Cell 2: Baseline sweep across L=[1, 3, 5] with SMOKE_TEST=False default
+    # Cell 2: Fast 5-min calibration preset + baseline sweep across L=[1, 3, 5]
+    assert "FAST_CALIBRATION = True" in cell2
     assert "SMOKE_TEST = False" in cell2
+    assert "REASONING_EFFORT = \"low\"" in cell2
     assert "LOOP_COUNTS = [1, 3, 5]" in cell2
+    assert "DEPTHS = [8, 12]" in cell2
+    assert "EVAL_BATCH_SIZE = 4" in cell2
+    assert "MAX_PROMPTS_PER_DEPTH = 4" in cell2
     assert "load_model_and_tokenizer" in cell2
     assert "run_baseline_eval" in cell2
+    assert "format_kv_latency_check" in cell2
     assert "AUTO_SHUTDOWN = True" in cell2
 
     # Cell 3: Guarded auto-shutdown
@@ -668,7 +700,282 @@ def test_chat_template_and_full_eos_token_id_list(
     out = capsys.readouterr().out
     assert "has_chat_template=True" in out
     assert "use_chat_template=True" in out
+    assert "reasoning_effort=low" in out
     assert "eos_token_id=[200006, 199999, 2]" in out
     assert res["metrics"][0]["pass_at_1"] == pytest.approx(1.0)
+    assert res["metrics"][0]["reasoning_effort"] == "low"
     for call in model.generate_calls:
         assert call["kwargs"]["eos_token_id"] == [200006, 199999, 2]
+
+
+def test_left_padded_batching_and_unpadded_token_counts(tmp_path: Path) -> None:
+    tok = _SubtokenMockTokenizer(pad_token_id=None, padding_side="right")
+    tok.vocab_size = 201088  # Inkling 2 vocab -> triggers 199999 pad fallback
+    tok.eos_token_id = 200006
+    tok._id_to_text[199999] = "<pad>"
+    tok._id_to_text[200006] = "<eos>"
+
+    # 5 prompts of deliberately different lengths to exercise left-padding alignment
+    prompts = [
+        "P0",
+        "P1 extra words here",
+        "P2 mid",
+        "P3 one two three four five",
+        "P4 tail prompt",
+    ]
+    rows = [
+        {
+            "id": f"nhop_d08_{i:05d}",
+            "task": "nhop",
+            "depth": 8,
+            "prompt": p,
+            "ground_truth": f"A{i}",
+            "intermediate_states": ["S0", f"A{i}"],
+            "rg_entry": None,
+        }
+        for i, p in enumerate(prompts)
+    ]
+
+    # Distinct reply lengths per prompt (2 tokens per whitespace word -> 2, 4, 6, 8, 10 tokens)
+    replies = [
+        "\\boxed{A0}",
+        "go \\boxed{A1}",
+        "step one \\boxed{A2}",
+        "step one two \\boxed{A3}",
+        "step one two three \\boxed{A4}",
+    ]
+    expected_tok_counts = [2, 4, 6, 8, 10]
+    greedy_map = {(3, p): r for p, r in zip(prompts, replies)}
+    sample_map = {(3, p): [r] * 4 for p, r in zip(prompts, replies)}
+
+    model = _ScriptedLoopedMockModel(tok, greedy_map, sample_map, initial_loops=3)
+    cfg = EvalConfig(
+        run_id="left_pad_batch_test",
+        eval_loops=[3],
+        pass_k=4,
+        batch_size=4,
+        runs_root=str(tmp_path),
+    )
+
+    res = run_baseline_eval(
+        model,
+        tok,
+        cfg,
+        rows=rows,
+        eval_batch_size=4,
+        samples_per_depth=5,
+        print_summary=False,
+        verbose=False,
+    )
+
+    assert tok.pad_token_id == 199999
+    assert tok.padding_side == "right"  # restored in finally
+    assert all(side == "left" for side in model.observed_padding_sides)
+
+    greedy_batches = [c["batch_prompts"] for c in model.generate_calls if not c["do_sample"]]
+    sample_batches = [c["batch_prompts"] for c in model.generate_calls if c["do_sample"]]
+    assert greedy_batches == [4, 1]
+    assert sample_batches == [2, 2, 1]
+    for c in model.generate_calls:
+        if c["do_sample"]:
+            assert c["batch_prompts"] * c["num_return_sequences"] <= 8
+
+    # Verify exact per-prompt unpadded token counts (no left-pad or prompt-token leakage)
+    sample_file = tmp_path / "left_pad_batch_test" / "samples.jsonl"
+    saved_samples = [
+        json.loads(line)
+        for line in sample_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [s["greedy"]["token_count"] for s in saved_samples] == expected_tok_counts
+    for s, exp_cnt in zip(saved_samples, expected_tok_counts):
+        assert [item["token_count"] for item in s["samples"]] == [exp_cnt] * 4
+    assert res["metrics"][0]["mean_tokens"] == pytest.approx(float(np.mean(expected_tok_counts)))
+
+
+def test_reasoning_effort_forwarding_logging_and_fallback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen_efforts: list[str | None] = []
+    tok = _SubtokenMockTokenizer(pad_token_id=0)
+    tok.chat_template = "TEMPLATE_WITH_EFFORT"
+
+    def _apply_with_effort(
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+        reasoning_effort: str | None = None,
+    ) -> str:
+        assert tokenize is False
+        assert add_generation_prompt is True
+        seen_efforts.append(reasoning_effort)
+        return f"EFFORT_{reasoning_effort} {messages[0]['content']}"
+
+    tok.apply_chat_template = _apply_with_effort  # type: ignore[attr-defined]
+
+    row = {
+        "id": "nhop_d08_00000",
+        "task": "nhop",
+        "depth": 8,
+        "prompt": "P_EFFORT",
+        "ground_truth": "A1",
+        "intermediate_states": ["S0", "A1"],
+        "rg_entry": None,
+    }
+    greedy_map = {(3, "EFFORT_low P_EFFORT"): "\\boxed{A1}"}
+    sample_map = {(3, "EFFORT_low P_EFFORT"): ["\\boxed{A1}"] * 4}
+    model = _ScriptedLoopedMockModel(tok, greedy_map, sample_map, initial_loops=3)
+
+    cfg = EvalConfig(
+        run_id="effort_test",
+        eval_loops=[3],
+        pass_k=4,
+        runs_root=str(tmp_path),
+    )
+    res = run_baseline_eval(
+        model,
+        tok,
+        cfg,
+        rows=[row],
+        reasoning_effort="low",
+        print_summary=False,
+        verbose=True,
+    )
+    out = capsys.readouterr().out
+    assert seen_efforts == ["low"]
+    assert "reasoning_effort=low" in out
+    assert res["metrics"][0]["reasoning_effort"] == "low"
+
+    disk_metrics = [
+        json.loads(line)
+        for line in (tmp_path / "effort_test" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert disk_metrics[0]["reasoning_effort"] == "low"
+
+
+def test_eos_200010_explicitly_excluded(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tok = _SubtokenMockTokenizer(pad_token_id=0)
+    tok.eos_token_id = [200006, 200010]  # type: ignore[assignment]
+    tok._id_to_text[200006] = "<eos>"
+    tok._id_to_text[200010] = "<|end_message|>"
+
+    row = {
+        "id": "nhop_d08_00000",
+        "task": "nhop",
+        "depth": 8,
+        "prompt": "P_EOS",
+        "ground_truth": "A1",
+        "intermediate_states": ["S0", "A1"],
+        "rg_entry": None,
+    }
+
+    class _EndMessageMockModel(_ScriptedLoopedMockModel):
+        def generate(
+            self,
+            input_ids: list[list[int]],
+            max_new_tokens: int,
+            num_return_sequences: int = 1,
+            do_sample: bool = False,
+            **kwargs: Any,
+        ) -> list[list[int]]:
+            self.observed_padding_sides.append(self.tokenizer.padding_side)
+            self.generate_calls.append(
+                {
+                    "num_loops": get_num_loops(self),
+                    "batch_prompts": len(input_ids),
+                    "num_return_sequences": num_return_sequences,
+                    "do_sample": do_sample,
+                    "max_new_tokens": max_new_tokens,
+                    "kwargs": dict(kwargs),
+                }
+            )
+            # Emit 200010 (<|end_message|>) BEFORE final \boxed{A1} + 200006 (<|return|>)
+            body_ids = self.tokenizer.encode("\\boxed{A1}", add_special_tokens=False)
+            outputs: list[list[int]] = []
+            for prompt_ids in input_ids:
+                for _ in range(num_return_sequences):
+                    outputs.append(list(prompt_ids) + [200010] + body_ids + [200006, 0])
+            return outputs
+
+    model = _EndMessageMockModel(tok, {}, {}, initial_loops=3)
+    model.generation_config = SimpleNamespace(eos_token_id=[200006, 200010, 199999])
+    model.config.text_config.eos_token_id = 200010
+
+    cfg = EvalConfig(
+        run_id="eos_exclude_test",
+        eval_loops=[3],
+        pass_k=4,
+        runs_root=str(tmp_path),
+    )
+    res = run_baseline_eval(
+        model,
+        tok,
+        cfg,
+        rows=[row],
+        print_summary=False,
+        verbose=True,
+    )
+    out = capsys.readouterr().out
+    assert "200010" not in out
+    for call in model.generate_calls:
+        eos_passed = call["kwargs"]["eos_token_id"]
+        assert 200010 not in eos_passed
+        assert eos_passed == [200006, 199999, 2]
+    # Because 200010 was NOT treated as EOS, \boxed{A1} after it is preserved and scored!
+    assert res["metrics"][0]["pass_at_1"] == pytest.approx(1.0)
+    assert res["metrics"][0]["mean_tokens"] == pytest.approx(3.0)  # [200010] + 2 subtokens
+
+
+def test_depths_filter_and_kv_latency_check(tmp_path: Path) -> None:
+    rows = _build_synthetic_dataset()  # depths 2, 4, 6, 8
+    tok = _SubtokenMockTokenizer(pad_token_id=0)
+    greedy_map = {(L, r["prompt"]): f"\\boxed{{{r['ground_truth']}}}" for L in (1, 3, 5) for r in rows}
+    sample_map = {(L, r["prompt"]): [f"\\boxed{{{r['ground_truth']}}}"] * 4 for L in (1, 3, 5) for r in rows}
+    model = _ScriptedLoopedMockModel(tok, greedy_map, sample_map, initial_loops=3)
+
+    cfg = EvalConfig(
+        run_id="depth_filter_test",
+        eval_loops=[1, 3, 5],
+        pass_k=4,
+        runs_root=str(tmp_path),
+    )
+    res = run_baseline_eval(
+        model,
+        tok,
+        cfg,
+        rows=rows,
+        depths=[4, 8],
+        print_summary=False,
+        verbose=False,
+    )
+    assert sorted({m["depth"] for m in res["metrics"]}) == [4, 8]
+    assert len(res["metrics"]) == 3 * 2
+
+    pass_line = format_kv_latency_check(
+        [
+            {"num_loops": 1, "ms_per_token": 80.0},
+            {"num_loops": 3, "ms_per_token": 140.0},
+            {"num_loops": 5, "ms_per_token": 210.0},
+        ],
+        [1, 3, 5],
+    )
+    assert "PASS" in pass_line
+    assert "L=1 80.0 ms/tok" in pass_line
+    assert "L=3 140.0 ms/tok" in pass_line
+    assert "L=5 210.0 ms/tok" in pass_line
+
+    fail_line = format_kv_latency_check(
+        [
+            {"num_loops": 1, "ms_per_token": 150.0},
+            {"num_loops": 3, "ms_per_token": 140.0},
+            {"num_loops": 5, "ms_per_token": 210.0},
+        ],
+        [1, 3, 5],
+    )
+    assert "FAIL" in fail_line
