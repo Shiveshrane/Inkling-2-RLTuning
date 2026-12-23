@@ -86,7 +86,7 @@ def default_budget_curriculum(
             BudgetStage(
                 name="Control",
                 start_step=0,
-                end_step=44,
+                end_step=29,
                 budget_tokens=max_len,
                 lam=0.0,
                 max_completion_length=max_len,
@@ -128,7 +128,7 @@ _PRESETS: dict[str, dict[str, Any]] = {
         "task": "nhop",
         "num_loops": 1,
         "unconstrained": True,
-        "max_steps": 45,
+        "max_steps": 30,
         "train_data_path": "data/track_a_train.jsonl",
         "val_data_path": "data/track_a_val.jsonl",
     },
@@ -136,7 +136,7 @@ _PRESETS: dict[str, dict[str, Any]] = {
         "task": "nhop",
         "num_loops": 3,
         "unconstrained": True,
-        "max_steps": 45,
+        "max_steps": 30,
         "train_data_path": "data/track_a_train.jsonl",
         "val_data_path": "data/track_a_val.jsonl",
     },
@@ -222,7 +222,7 @@ class RunConfig:
     beta: float = 0.01
     temperature: float = 0.8
     max_steps: int = 90
-    save_steps: int = 30
+    save_steps: int = 15
     log_steps: int = 10
     sample_log_steps: int = 30
     num_fixed_val_samples: int = 5

@@ -79,12 +79,13 @@ def test_all_six_presets_valid() -> None:
     r0_l1 = RunConfig.from_preset("R0_nhop_L1_unconstrained")
     assert r0_l1.unconstrained is True
     assert r0_l1.num_loops == 1
-    assert r0_l1.max_steps == 45
+    assert r0_l1.max_steps == 30
+    assert r0_l1.save_steps == 15
     assert r0_l1.stage_for_step(0).lam == 0.0
     r0 = RunConfig.from_preset("R0_nhop_L3_unconstrained")
     assert r0.unconstrained is True
     assert r0.stage_for_step(0).lam == 0.0
-    assert r0.stage_for_step(44).lam == 0.0
+    assert r0.stage_for_step(29).lam == 0.0
     assert r0.train_depths == [6, 8, 10, 12]
     assert r0.per_device_train_batch_size == 2
     assert r0.gradient_accumulation_steps == 2
@@ -93,8 +94,8 @@ def test_all_six_presets_valid() -> None:
     assert r0.max_completion_length == 320
     assert r0.learning_rate == pytest.approx(4e-5)
     assert r0.beta == pytest.approx(0.01)
-    assert r0.max_steps == 45
-    assert r0.save_steps == 30
+    assert r0.max_steps == 30
+    assert r0.save_steps == 15
     assert r0.log_steps == 10
     assert r0.sample_log_steps == 30
     assert r0.eos_token_ids == [200006]

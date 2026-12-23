@@ -1200,7 +1200,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num_loops", type=int, default=3)
     parser.add_argument("--task", type=str, choices=("nhop", "countdown"), default="nhop")
     parser.add_argument("--max_steps", type=int, default=90)
-    parser.add_argument("--save_steps", type=int, default=30)
+    parser.add_argument("--save_steps", type=int, default=15)
     parser.add_argument("--log_steps", type=int, default=10)
     parser.add_argument("--sample_log_steps", type=int, default=30)
     parser.add_argument("--unconstrained", action="store_true")
