@@ -1,0 +1,530 @@
+"""Publication-grade 300-DPI Matplotlib plotting & transcript exporter (CPU-only)."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+import json
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")  # Headless CPU-safe backend
+import matplotlib.pyplot as plt
+import numpy as np
+
+from src.logging_utils import JsonlLogger
+
+_RUN_STYLES: dict[str, dict[str, Any]] = {
+    "base": {"label": "Base (untuned)", "color": "#6c757d", "ls": "--", "marker": "s"},
+    "base_L1": {"label": "Base (L=1)", "color": "#adb5bd", "ls": "--", "marker": "s"},
+    "base_L3": {"label": "Base (L=3)", "color": "#6c757d", "ls": "--", "marker": "o"},
+    "R0_nhop_L3_unconstrained": {
+        "label": "R0 (L=3, unconstrained)",
+        "color": "#2b8a3e",
+        "ls": "-",
+        "marker": "^",
+    },
+    "R1_nhop_L1_squeezed": {
+        "label": "R1 (L=1, squeezed)",
+        "color": "#e03131",
+        "ls": "-",
+        "marker": "s",
+    },
+    "R2_nhop_L3_squeezed": {
+        "label": "R2 (L=3, squeezed)",
+        "color": "#1971c2",
+        "ls": "-",
+        "marker": "o",
+    },
+    "R3_nhop_L5_squeezed": {
+        "label": "R3 (L=5, squeezed)",
+        "color": "#7048e8",
+        "ls": "-",
+        "marker": "D",
+    },
+    "R4_trackB_L1_squeezed": {
+        "label": "R4 (Track B, L=1)",
+        "color": "#f76707",
+        "ls": "-",
+        "marker": "s",
+    },
+    "R5_trackB_L3_squeezed": {
+        "label": "R5 (Track B, L=3)",
+        "color": "#0ca678",
+        "ls": "-",
+        "marker": "o",
+    },
+}
+
+
+def _style_for_run(run_id: str) -> dict[str, Any]:
+    if run_id in _RUN_STYLES:
+        return dict(_RUN_STYLES[run_id])
+    return {"label": run_id, "color": None, "ls": "-", "marker": "o"}
+
+
+def _load_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _collect_eval_rows(eval_root: str | Path) -> list[dict[str, Any]]:
+    root = Path(eval_root)
+    summary = _load_json_if_exists(root / "suite_summary.json")
+    if summary and isinstance(summary.get("all_metrics"), list):
+        return list(summary["all_metrics"])
+
+    rows: list[dict[str, Any]] = []
+    if not root.exists():
+        return rows
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("extrapolation_") or entry.name == "probes":
+            continue
+        m_path = entry / "metrics.jsonl"
+        if m_path.exists():
+            rows.extend(JsonlLogger(m_path).read_all())
+    return rows
+
+
+def plot_training_curves(
+    runs_root: str | Path,
+    output_path: str | Path,
+    run_ids: Sequence[str] | None = None,
+) -> Path | None:
+    """Plot (a) training accuracy and (b) mean CoT tokens vs. step with phase lines."""
+    root = Path(runs_root)
+    candidates = (
+        list(run_ids)
+        if run_ids is not None
+        else [
+            "R0_nhop_L3_unconstrained",
+            "R1_nhop_L1_squeezed",
+            "R2_nhop_L3_squeezed",
+            "R3_nhop_L5_squeezed",
+        ]
+    )
+
+    series: list[tuple[str, list[dict[str, Any]]]] = []
+    for rid in candidates:
+        m_path = root / rid / "metrics.jsonl"
+        if m_path.exists():
+            rows = JsonlLogger(m_path).read_all()
+            if rows:
+                rows.sort(key=lambda r: int(r.get("step", 0)))
+                series.append((rid, rows))
+
+    if not series:
+        return None
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.5), constrained_layout=True)
+    ax_acc, ax_tok = axes
+
+    for rid, rows in series:
+        style = _style_for_run(rid)
+        steps = [int(r["step"]) for r in rows]
+        accs = [100.0 * float(r["accuracy"]) for r in rows]
+        toks = [float(r["mean_tokens"]) for r in rows]
+        ax_acc.plot(
+            steps,
+            accs,
+            label=style["label"],
+            color=style["color"],
+            linestyle=style["ls"],
+            marker=style["marker"],
+            linewidth=2.0,
+            markersize=5,
+        )
+        ax_tok.plot(
+            steps,
+            toks,
+            label=style["label"],
+            color=style["color"],
+            linestyle=style["ls"],
+            marker=style["marker"],
+            linewidth=2.0,
+            markersize=5,
+        )
+
+    for ax in (ax_acc, ax_tok):
+        for boundary, text in ((25, "Phase B"), (60, "Phase C")):
+            ax.axvline(boundary, color="#868e96", linestyle=":", linewidth=1.2)
+            ax.text(boundary + 1, ax.get_ylim()[1] * 0.98, text, fontsize=8, color="#495057", va="top")
+        ax.set_xlabel("GRPO Step")
+        ax.grid(True, alpha=0.25)
+
+    ax_acc.set_ylabel("Training Accuracy (%)")
+    ax_acc.set_title("(a) Accuracy Under Token Squeezing")
+    ax_acc.set_ylim(-2, 108)
+    ax_tok.set_ylabel("Mean Generated CoT Tokens")
+    ax_tok.set_title("(b) CoT Length Compression")
+    ax_tok.legend(frameon=True, fontsize=8.5)
+
+    fig.suptitle("GRPO Training Dynamics (Track A: N-Hop Pointer Chasing)", fontsize=12, fontweight="bold")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def plot_depth_vs_accuracy(
+    eval_root: str | Path,
+    output_path: str | Path,
+) -> Path | None:
+    """Plot held-out (a) pass@1 accuracy and (b) mean CoT tokens vs. depth."""
+    rows = [r for r in _collect_eval_rows(eval_root) if r.get("task", "nhop") == "nhop"]
+    if not rows:
+        return None
+
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        key = str(row.get("run_id", "unknown"))
+        if key == "base":
+            key = f"base_L{int(row.get('num_loops', 0))}"
+        grouped[key].append(row)
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.5), constrained_layout=True)
+    ax_acc, ax_tok = axes
+
+    for key in sorted(grouped.keys()):
+        pts = sorted(grouped[key], key=lambda r: int(r["depth"]))
+        style = _style_for_run(key)
+        depths = [int(p["depth"]) for p in pts]
+        accs = [100.0 * float(p["pass_at_1"]) for p in pts]
+        toks = [float(p["mean_tokens"]) for p in pts]
+        ax_acc.plot(
+            depths,
+            accs,
+            label=style["label"],
+            color=style["color"],
+            linestyle=style["ls"],
+            marker=style["marker"],
+            linewidth=2.0,
+            markersize=6,
+        )
+        ax_tok.plot(
+            depths,
+            toks,
+            label=style["label"],
+            color=style["color"],
+            linestyle=style["ls"],
+            marker=style["marker"],
+            linewidth=2.0,
+            markersize=6,
+        )
+
+    for ax in (ax_acc, ax_tok):
+        ax.axvline(14, color="#868e96", linestyle=":", linewidth=1.2)
+        ax.text(14.15, ax.get_ylim()[0] + (ax.get_ylim()[1] - ax.get_ylim()[0]) * 0.05, "OOD", fontsize=8, color="#495057")
+        ax.set_xlabel("Hop Depth (d)")
+        ax.grid(True, alpha=0.25)
+
+    ax_acc.set_ylabel("Held-Out Greedy Accuracy (%)")
+    ax_acc.set_title("(a) Depth vs. Accuracy (d=16 Unseen)")
+    ax_acc.set_ylim(-2, 108)
+    ax_tok.set_ylabel("Mean CoT Tokens")
+    ax_tok.set_title("(b) Depth vs. Generated CoT Tokens")
+    ax_tok.legend(frameon=True, fontsize=8.5)
+
+    fig.suptitle("Held-Out Evaluation Across Hop Depths", fontsize=12, fontweight="bold")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def plot_systems_pareto(
+    eval_root: str | Path,
+    output_path: str | Path,
+) -> Path | None:
+    """Plot (a) Accuracy vs. Mean CoT Tokens and (b) Accuracy vs. Wall-Clock Latency (ms)."""
+    rows = [r for r in _collect_eval_rows(eval_root) if r.get("task", "nhop") == "nhop"]
+    if not rows:
+        return None
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.5), constrained_layout=True)
+    ax_tok, ax_lat = axes
+
+    by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        key = str(r.get("run_id", "unknown"))
+        if key == "base":
+            key = f"base_L{int(r.get('num_loops', 0))}"
+        by_run[key].append(r)
+
+    for key in sorted(by_run.keys()):
+        pts = by_run[key]
+        style = _style_for_run(key)
+        toks = [float(p["mean_tokens"]) for p in pts]
+        lats = [float(p["latency_ms_per_problem"]) for p in pts]
+        accs = [100.0 * float(p["pass_at_1"]) for p in pts]
+        depths = [int(p["depth"]) for p in pts]
+
+        ax_tok.scatter(toks, accs, label=style["label"], color=style["color"], marker=style["marker"], s=65, alpha=0.9)
+        ax_lat.scatter(lats, accs, label=style["label"], color=style["color"], marker=style["marker"], s=65, alpha=0.9)
+        for t, lat, a, d in zip(toks, lats, accs, depths):
+            ax_tok.annotate(f"d={d}", (t, a), textcoords="offset points", xytext=(4, 3), fontsize=6.5, color="#495057")
+            ax_lat.annotate(f"d={d}", (lat, a), textcoords="offset points", xytext=(4, 3), fontsize=6.5, color="#495057")
+
+    for ax in (ax_tok, ax_lat):
+        ax.set_ylabel("Held-Out Greedy Accuracy (%)")
+        ax.set_ylim(-2, 108)
+        ax.grid(True, alpha=0.25)
+
+    ax_tok.set_xlabel("Mean Generated CoT Tokens")
+    ax_tok.set_title("(a) Accuracy vs. Token Budget")
+    ax_lat.set_xlabel("Wall-Clock Latency (ms / problem)")
+    ax_lat.set_title("(b) Accuracy vs. A100 Latency")
+    ax_lat.legend(frameon=True, fontsize=8.5)
+
+    fig.suptitle("Systems Pareto Frontier (Accuracy vs. Tokens & Latency)", fontsize=12, fontweight="bold")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def plot_loop_extrapolation(
+    eval_root: str | Path,
+    output_path: str | Path,
+    source_run_id: str = "R2_nhop_L3_squeezed",
+) -> Path | None:
+    """Plot R2 (trained at L=3) evaluated untouched at L={1,3,5,7} on d=12, 16."""
+    m_path = Path(eval_root) / f"extrapolation_{source_run_id}" / "metrics.jsonl"
+    if not m_path.exists():
+        return None
+    rows = JsonlLogger(m_path).read_all()
+    if not rows:
+        return None
+
+    by_depth: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_depth[int(r["depth"])].append(r)
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.0, 4.3), constrained_layout=True)
+    ax_acc, ax_tok = axes
+    depth_colors = {12: "#1971c2", 16: "#e03131"}
+
+    for depth in sorted(by_depth.keys()):
+        pts = sorted(by_depth[depth], key=lambda r: int(r["num_loops"]))
+        loops = [int(p["num_loops"]) for p in pts]
+        accs = [100.0 * float(p["pass_at_1"]) for p in pts]
+        toks = [float(p["mean_tokens"]) for p in pts]
+        color = depth_colors.get(depth)
+        ax_acc.plot(loops, accs, label=f"Depth d={depth}", color=color, marker="o", linewidth=2.2, markersize=7)
+        ax_tok.plot(loops, toks, label=f"Depth d={depth}", color=color, marker="o", linewidth=2.2, markersize=7)
+
+    for ax in (ax_acc, ax_tok):
+        ax.axvline(3, color="#2b8a3e", linestyle="--", linewidth=1.5, label="Train L=3")
+        ax.set_xlabel("Test-Time Loop Count (L)")
+        ax.set_xticks(sorted({int(r["num_loops"]) for r in rows}))
+        ax.grid(True, alpha=0.25)
+
+    ax_acc.set_ylabel("Greedy Accuracy (%)")
+    ax_acc.set_title("(a) Accuracy Extrapolation")
+    ax_acc.set_ylim(-2, 108)
+    ax_tok.set_ylabel("Mean Generated CoT Tokens")
+    ax_tok.set_title("(b) CoT Length vs. Loop Count")
+    ax_tok.legend(frameon=True, fontsize=8.5)
+
+    fig.suptitle(f"Zero-Shot Test-Time Loop Extrapolation ({source_run_id})", fontsize=12, fontweight="bold")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def plot_probe_heatmaps(
+    probe_root: str | Path,
+    output_path: str | Path,
+) -> Path | None:
+    """Plot Loop x Hop factored Digit & Letter probe heatmaps for R0 vs R2 (+ delta)."""
+    root = Path(probe_root)
+    summary = _load_json_if_exists(root / "probe_summary.json")
+    results: dict[str, dict[str, Any]] = {}
+    if summary and isinstance(summary.get("results"), dict):
+        results = dict(summary["results"])
+    elif root.exists():
+        for path in sorted(root.glob("*_probe_results.json")):
+            data = _load_json_if_exists(path)
+            if data and "tag" in data:
+                results[str(data["tag"])] = data
+
+    if not results:
+        return None
+
+    r0_key = next((k for k in results if "R0" in k), None)
+    r2_key = next((k for k in results if "R2" in k), None)
+    if r0_key and r2_key:
+        r0_res, r2_res = results[r0_key], results[r2_key]
+        row_specs = [
+            ("digit_acc", f"Digit Probe (chance={100.0 * float(r2_res['chance_digit']):.1f}%)"),
+            ("letter_acc", f"Letter Probe (chance={100.0 * float(r2_res['chance_letter']):.1f}%)"),
+        ]
+        col_titles = [r0_key, r2_key, "Delta (R2 - R0) pp"]
+        hop_labels = list(r2_res["hop_labels"])
+        loop_labels = list(r2_res["loop_labels"])
+        ncols = 3
+        fig, axes = plt.subplots(2, ncols, figsize=(4.5 * ncols, 6.8), constrained_layout=True)
+
+        for r_idx, (metric_key, metric_label) in enumerate(row_specs):
+            m0 = np.asarray(r0_res[metric_key], dtype=np.float64) * 100.0
+            m2 = np.asarray(r2_res[metric_key], dtype=np.float64) * 100.0
+            matrices = [
+                (m0, "viridis", 0.0, 100.0, False),
+                (m2, "viridis", 0.0, 100.0, False),
+                (m2 - m0, "RdBu_r", -40.0, 40.0, True),
+            ]
+            for c_idx, (mat, cmap, vmin, vmax, is_delta) in enumerate(matrices):
+                ax = axes[r_idx, c_idx]
+                im = ax.imshow(mat, aspect="auto", cmap=cmap, vmin=vmin, vmax=vmax)
+                ax.set_xticks(range(len(hop_labels)))
+                ax.set_xticklabels(hop_labels, fontsize=8)
+                ax.set_yticks(range(len(loop_labels)))
+                ax.set_yticklabels(loop_labels, fontsize=8)
+                ax.set_xlabel("Intermediate Hop State")
+                ax.set_ylabel(f"Loop Pass\n{metric_label}" if c_idx == 0 else "Loop Pass")
+                ax.set_title(col_titles[c_idx], fontsize=9.5)
+                for i in range(mat.shape[0]):
+                    for j in range(mat.shape[1]):
+                        val = mat[i, j]
+                        txt = f"{val:+.0f}" if is_delta else f"{val:.0f}"
+                        txt_color = "white" if (not is_delta and val < 45) or (is_delta and abs(val) > 22) else "black"
+                        ax.text(j, i, txt, ha="center", va="center", fontsize=7.5, color=txt_color)
+                fig.colorbar(im, ax=ax, shrink=0.85)
+    else:
+        ordered = sorted(results.keys())
+        sample = results[ordered[0]]
+        hop_labels = list(sample["hop_labels"])
+        loop_labels = list(sample["loop_labels"])
+        row_specs = [
+            ("digit_acc", f"Digit (chance={100.0 * float(sample['chance_digit']):.1f}%)"),
+            ("letter_acc", f"Letter (chance={100.0 * float(sample['chance_letter']):.1f}%)"),
+        ]
+        fig, axes = plt.subplots(2, len(ordered), figsize=(4.5 * len(ordered), 6.8), squeeze=False, constrained_layout=True)
+        for r_idx, (metric_key, metric_label) in enumerate(row_specs):
+            for c_idx, key in enumerate(ordered):
+                ax = axes[r_idx, c_idx]
+                mat = np.asarray(results[key][metric_key], dtype=np.float64) * 100.0
+                im = ax.imshow(mat, aspect="auto", cmap="viridis", vmin=0.0, vmax=100.0)
+                ax.set_xticks(range(len(hop_labels)))
+                ax.set_xticklabels(hop_labels, fontsize=8)
+                ax.set_yticks(range(len(loop_labels)))
+                ax.set_yticklabels(loop_labels, fontsize=8)
+                ax.set_xlabel("Intermediate Hop State")
+                ax.set_ylabel(f"Loop Pass\n{metric_label}" if c_idx == 0 else "Loop Pass")
+                ax.set_title(key, fontsize=9.5)
+                for i in range(mat.shape[0]):
+                    for j in range(mat.shape[1]):
+                        val = mat[i, j]
+                        ax.text(j, i, f"{val:.0f}", ha="center", va="center", fontsize=7.5, color="white" if val < 45 else "black")
+                fig.colorbar(im, ax=ax, shrink=0.85)
+
+    fig.suptitle(
+        "Factored Linear Probe Accuracy by Loop Pass & Intermediate Hop",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def export_compression_transcripts(
+    runs_root: str | Path,
+    output_md_path: str | Path,
+    run_ids: Sequence[str] = (
+        "R2_nhop_L3_squeezed",
+        "R1_nhop_L1_squeezed",
+        "R0_nhop_L3_unconstrained",
+    ),
+) -> Path | None:
+    """Export qualitative CoT compression transcripts across saved checkpoints."""
+    root = Path(runs_root)
+    lines: list[str] = ["# Qualitative CoT Compression Transcripts", ""]
+    found_any = False
+
+    for rid in run_ids:
+        run_dir = root / rid
+        samples_path = run_dir / "samples.jsonl"
+        audit_path = run_dir / "step1_audit.json"
+        if not samples_path.exists() and not audit_path.exists():
+            continue
+        found_any = True
+        lines.append(f"## `{rid}`")
+        lines.append("")
+
+        audit = _load_json_if_exists(audit_path)
+        if audit and isinstance(audit.get("records"), list):
+            lines.append("### Step 1 Eyeball Sample (first 2)")
+            lines.append("")
+            for rec in audit["records"][:2]:
+                snippet = str(rec.get("raw_text", "")).replace("\n", " ").strip()[:240]
+                lines.append(
+                    f"- `{rec.get('prompt_id')}` | gt=`{rec.get('ground_truth')}` | "
+                    f"pred=`{rec.get('extracted_pred')}` | toks={rec.get('token_count')} | "
+                    f"rwd={float(rec.get('reward', 0.0)):.3f}: `{snippet}`"
+                )
+            lines.append("")
+
+        if samples_path.exists():
+            rows = JsonlLogger(samples_path).read_all()
+            by_step: dict[int, list[dict[str, Any]]] = defaultdict(list)
+            for row in rows:
+                by_step[int(row.get("step", 0))].append(row)
+            if by_step:
+                lines.append("| Step | Prompt ID | Depth | GT | Pred | Correct | Tokens | Output Snippet |")
+                lines.append("| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |")
+                for step in sorted(by_step.keys()):
+                    for row in by_step[step]:
+                        snippet = str(row.get("raw_text", "")).replace("\n", " ").replace("|", "\\|").strip()
+                        if len(snippet) > 140:
+                            snippet = snippet[:137] + "..."
+                        lines.append(
+                            f"| {step} | `{row.get('id')}` | {row.get('depth')} | "
+                            f"`{row.get('ground_truth')}` | `{row.get('extracted_pred')}` | "
+                            f"{'✓' if row.get('correct') else '✗'} | {row.get('token_count')} | {snippet} |"
+                        )
+                lines.append("")
+
+    if not found_any:
+        return None
+
+    out = Path(output_md_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return out
+
+
+def generate_all_figures(
+    runs_root: str | Path = "runs",
+    figures_dir: str | Path | None = None,
+) -> dict[str, Path | None]:
+    """Generate all available 300-DPI paper figures and CoT compression markdown."""
+    root = Path(runs_root)
+    eval_root = root / "final_eval"
+    probe_root = eval_root / "probes"
+    out_dir = Path(figures_dir) if figures_dir is not None else root / "figures"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    return {
+        "training_curves": plot_training_curves(root, out_dir / "fig1_training_curves.png"),
+        "depth_vs_accuracy": plot_depth_vs_accuracy(eval_root, out_dir / "fig2_depth_vs_accuracy.png"),
+        "systems_pareto": plot_systems_pareto(eval_root, out_dir / "fig3_systems_pareto.png"),
+        "loop_extrapolation": plot_loop_extrapolation(eval_root, out_dir / "fig4_loop_extrapolation.png"),
+        "probe_heatmaps": plot_probe_heatmaps(probe_root, out_dir / "fig5_probe_heatmaps.png"),
+        "compression_transcripts": export_compression_transcripts(
+            root, out_dir / "compression_transcripts.md"
+        ),
+    }

@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 import gc
 import inspect
+import json
 import math
 from pathlib import Path
 import time
@@ -22,6 +23,7 @@ from src.config import EvalConfig
 from src.logging_utils import (
     JsonlLogger,
     atomic_write_json,
+    find_latest_adapter_checkpoint,
     prepare_run_dir,
     seed_everything,
 )
@@ -590,6 +592,7 @@ def evaluate_depth_group(
     use_chat_template: bool = True,
     eval_batch_size: int = 4,
     reasoning_effort: str | None = "low",
+    greedy_only: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Evaluate a single (num_loops, depth) group for pass@1, pass@k, tokens, latency, VRAM."""
     if not rows:
@@ -642,27 +645,32 @@ def evaluate_depth_group(
         use_cuda=use_cuda,
     )
 
-    # Sampled pass@k (24 GB L4-safe: cap concurrent sequences so batch_prompts * k <= 8)
     pass_k = int(config.pass_k)
-    sample_prompt_batch_size = max(
-        1,
-        min(greedy_batch_size, MAX_CONCURRENT_SAMPLE_SEQUENCES // max(1, pass_k)),
-    )
-    sample_texts, sample_counts, sample_ms = _generate_grouped(
-        model,
-        text_tok,
-        prompts,
-        prompt_batch_size=sample_prompt_batch_size,
-        num_return_sequences=pass_k,
-        do_sample=True,
-        temperature=config.sample_temperature,
-        max_new_tokens=config.max_new_tokens,
-        eos_ids=eos_ids,
-        pad_token_id=pad_token_id,
-        torch_mod=torch_mod,
-        use_torch=use_torch,
-        use_cuda=use_cuda,
-    )
+    if greedy_only:
+        sample_texts: list[list[str]] = [[] for _ in rows]
+        sample_counts: list[list[int]] = [[] for _ in rows]
+        sample_ms = 0.0
+    else:
+        # Sampled pass@k (24 GB L4-safe: cap concurrent sequences so batch_prompts * k <= 8)
+        sample_prompt_batch_size = max(
+            1,
+            min(greedy_batch_size, MAX_CONCURRENT_SAMPLE_SEQUENCES // max(1, pass_k)),
+        )
+        sample_texts, sample_counts, sample_ms = _generate_grouped(
+            model,
+            text_tok,
+            prompts,
+            prompt_batch_size=sample_prompt_batch_size,
+            num_return_sequences=pass_k,
+            do_sample=True,
+            temperature=config.sample_temperature,
+            max_new_tokens=config.max_new_tokens,
+            eos_ids=eos_ids,
+            pad_token_id=pad_token_id,
+            torch_mod=torch_mod,
+            use_torch=use_torch,
+            use_cuda=use_cuda,
+        )
 
     if use_cuda:
         max_alloc = getattr(torch_mod.cuda, "max_memory_allocated", None)
@@ -737,9 +745,13 @@ def evaluate_depth_group(
                 }
             )
 
-        pak = compute_pass_at_k(len(sample_texts[idx]), num_s_correct, pass_k)
+        if greedy_only:
+            pak = float(g_ok)
+            r_std = 0.0
+        else:
+            pak = compute_pass_at_k(len(sample_texts[idx]), num_s_correct, pass_k)
+            r_std = float(np.std(np.asarray(s_rewards, dtype=np.float64)))
         sample_pass_k_list.append(pak)
-        r_std = float(np.std(np.asarray(s_rewards, dtype=np.float64)))
         group_reward_stds.append(r_std)
 
         if idx < samples_per_depth:
@@ -769,10 +781,29 @@ def evaluate_depth_group(
 
     n = len(rows)
     greedy_tok_arr = np.asarray(greedy_tok_list, dtype=np.float64)
-    sample_tok_arr = np.asarray(all_sample_tok_list, dtype=np.float64)
     std_arr = np.asarray(group_reward_stds, dtype=np.float64)
 
-    pass_at_k_val = float(np.mean(sample_pass_k_list))
+    pass_at_1_val = float(np.mean(greedy_correct))
+    if greedy_only:
+        pass_at_k_val = pass_at_1_val
+        sample_acc_val: float | None = None
+        sample_fmt_val: float | None = None
+        sample_mean_tok_val: float | None = None
+        sample_p90_tok_val: float | None = None
+        sample_lat_ms_val = 0.0
+        mean_group_std_val = 0.0
+        nonzero_var_val = 0.0
+    else:
+        sample_tok_arr = np.asarray(all_sample_tok_list, dtype=np.float64)
+        pass_at_k_val = float(np.mean(sample_pass_k_list))
+        sample_acc_val = float(np.mean(all_sample_correct))
+        sample_fmt_val = float(np.mean(all_sample_has_box))
+        sample_mean_tok_val = float(np.mean(sample_tok_arr))
+        sample_p90_tok_val = float(np.percentile(sample_tok_arr, 90))
+        sample_lat_ms_val = float(sample_ms / n)
+        mean_group_std_val = float(np.mean(std_arr))
+        nonzero_var_val = float(np.mean(std_arr > 0.0))
+
     mean_tokens_val = float(np.mean(greedy_tok_arr))
     latency_ms_per_prob = float(greedy_ms / n)
     ms_per_token = float(latency_ms_per_prob / mean_tokens_val) if mean_tokens_val > 0.0 else 0.0
@@ -784,22 +815,23 @@ def evaluate_depth_group(
         "depth": depth,
         "num_problems": n,
         "pass_k": pass_k,
-        "pass_at_1": float(np.mean(greedy_correct)),
+        "pass_at_1": pass_at_1_val,
         "pass_at_k": pass_at_k_val,
         "format_rate": float(np.mean(greedy_has_box)),
-        "sample_accuracy": float(np.mean(all_sample_correct)),
-        "sample_format_rate": float(np.mean(all_sample_has_box)),
+        "sample_accuracy": sample_acc_val,
+        "sample_format_rate": sample_fmt_val,
         "mean_tokens": mean_tokens_val,
         "p90_tokens": float(np.percentile(greedy_tok_arr, 90)),
-        "sample_mean_tokens": float(np.mean(sample_tok_arr)),
-        "sample_p90_tokens": float(np.percentile(sample_tok_arr, 90)),
+        "sample_mean_tokens": sample_mean_tok_val,
+        "sample_p90_tokens": sample_p90_tok_val,
         "latency_ms_per_problem": latency_ms_per_prob,
         "ms_per_token": ms_per_token,
-        "sample_latency_ms_per_problem": float(sample_ms / n),
-        "mean_group_reward_std": float(np.mean(std_arr)),
-        "nonzero_variance_rate": float(np.mean(std_arr > 0.0)),
+        "sample_latency_ms_per_problem": sample_lat_ms_val,
+        "mean_group_reward_std": mean_group_std_val,
+        "nonzero_variance_rate": nonzero_var_val,
         "peak_vram_gb": peak_vram_gb,
         "reasoning_effort": reasoning_effort,
+        "greedy_only": bool(greedy_only),
     }
     if pass_k == 4:
         metrics_row["pass_at_4"] = pass_at_k_val
@@ -819,6 +851,7 @@ def run_baseline_eval(
     use_chat_template: bool = True,
     eval_batch_size: int = 4,
     reasoning_effort: str | None = "low",
+    greedy_only: bool = False,
     resume: bool = False,
     print_summary: bool = True,
     verbose: bool = True,
@@ -921,6 +954,7 @@ def run_baseline_eval(
                     use_chat_template=use_chat_template,
                     eval_batch_size=eval_batch_size,
                     reasoning_effort=reasoning_effort,
+                    greedy_only=greedy_only,
                 )
                 metrics_logger.append(metric_row)
                 for sample_row in sample_records:
@@ -975,4 +1009,305 @@ def run_baseline_eval(
         "sft_gate": gate_result,
         "summary_table": summary_table,
         "kv_latency_check": kv_latency_check,
+    }
+
+
+DEFAULT_MATRIX_RUN_IDS: tuple[str, ...] = (
+    "R0_nhop_L3_unconstrained",
+    "R1_nhop_L1_squeezed",
+    "R2_nhop_L3_squeezed",
+    "R3_nhop_L5_squeezed",
+    "R4_trackB_L1_squeezed",
+    "R5_trackB_L3_squeezed",
+)
+
+
+def load_or_swap_lora_adapter(
+    model: Any,
+    adapter_path: str | Path | None,
+    adapter_name: str = "eval",
+) -> Any:
+    """Attach, swap, or temporarily disable a LoRA adapter on a single base model.
+
+    Avoids reloading 20 GB base weights between evaluation/probe runs.
+    """
+    if adapter_path is None:
+        disable_layers = getattr(model, "disable_adapter_layers", None)
+        if callable(disable_layers):
+            disable_layers()
+            return model
+        disable_fn = getattr(model, "disable_adapter", None)
+        if callable(disable_fn):
+            ctx = disable_fn()
+            if hasattr(ctx, "__enter__"):
+                ctx.__enter__()
+            return model
+        return model
+
+    adapter_dir = str(adapter_path)
+    load_adapter = getattr(model, "load_adapter", None)
+    set_adapter = getattr(model, "set_adapter", None)
+    if callable(load_adapter) and callable(set_adapter):
+        peft_cfg = getattr(model, "peft_config", None)
+        delete_adapter = getattr(model, "delete_adapter", None)
+        if isinstance(peft_cfg, dict) and adapter_name in peft_cfg and callable(delete_adapter):
+            if getattr(model, "active_adapter", None) == adapter_name:
+                other_names = [k for k in peft_cfg.keys() if k != adapter_name]
+                if other_names:
+                    set_adapter(other_names[0])
+            try:
+                delete_adapter(adapter_name)
+            except Exception:
+                pass
+        load_adapter(adapter_dir, adapter_name=adapter_name, is_trainable=False)
+        set_adapter(adapter_name)
+        enable_layers = getattr(model, "enable_adapter_layers", None)
+        if callable(enable_layers):
+            enable_layers()
+        return model
+
+    from peft import PeftModel  # type: ignore[import-not-found]
+
+    peft_model = PeftModel.from_pretrained(
+        model,
+        adapter_dir,
+        adapter_name=adapter_name,
+        is_trainable=False,
+    )
+    enable_layers = getattr(peft_model, "enable_adapter_layers", None)
+    if callable(enable_layers):
+        enable_layers()
+    return peft_model
+
+
+def discover_trained_adapters(
+    runs_root: str | Path,
+    candidate_run_ids: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Discover completed LoRA adapters under ``runs_root/<run_id>/adapters/``."""
+    root = Path(runs_root)
+    candidates = list(DEFAULT_MATRIX_RUN_IDS if candidate_run_ids is None else candidate_run_ids)
+    discovered: list[dict[str, Any]] = []
+
+    for run_id in candidates:
+        run_dir = root / run_id
+        adapters_dir = run_dir / "adapters"
+        if not adapters_dir.exists():
+            continue
+
+        final_dir = adapters_dir / "final"
+        chosen_path: Path | None = None
+        if final_dir.exists() and any(final_dir.iterdir()):
+            chosen_path = final_dir
+        else:
+            latest = find_latest_adapter_checkpoint(adapters_dir)
+            if latest is not None:
+                chosen_path = latest[1]
+        if chosen_path is None:
+            continue
+
+        cfg_data: dict[str, Any] = {}
+        cfg_path = run_dir / "config.json"
+        if cfg_path.exists():
+            try:
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cfg_data = {}
+
+        num_loops = cfg_data.get("num_loops")
+        if not isinstance(num_loops, int) or isinstance(num_loops, bool):
+            if "_L1_" in run_id:
+                num_loops = 1
+            elif "_L5_" in run_id:
+                num_loops = 5
+            else:
+                num_loops = 3
+
+        task = str(cfg_data.get("task") or ("countdown" if "trackB" in run_id else "nhop"))
+        discovered.append(
+            {
+                "run_id": run_id,
+                "adapter_path": str(chosen_path),
+                "num_loops": int(num_loops),
+                "task": task,
+                "is_final": chosen_path == final_dir,
+            }
+        )
+
+    return discovered
+
+
+def run_heldout_eval_suite(
+    model: Any,
+    tokenizer: Any,
+    specs: Sequence[dict[str, Any]],
+    *,
+    runs_root: str | Path = "runs",
+    eval_subdir: str = "final_eval",
+    greedy_only: bool = True,
+    eval_batch_size: int = 8,
+    max_per_depth: int | None = 50,
+    max_new_tokens: int = 320,
+    reasoning_effort: str | None = "low",
+    samples_per_depth: int = 3,
+    resume: bool = True,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Evaluate base and/or LoRA-adapted runs on held-out splits using one loaded base model."""
+    torch_mod = _get_torch()
+    suite_root = Path(runs_root) / eval_subdir
+    suite_root.mkdir(parents=True, exist_ok=True)
+    active_model = model
+    results: dict[str, Any] = {}
+    combined_metrics: list[dict[str, Any]] = []
+
+    for idx, spec in enumerate(specs):
+        eval_id = str(spec["eval_id"])
+        adapter_path = spec.get("adapter_path")
+        eval_loops = [int(x) for x in spec["eval_loops"]]
+        depths = spec.get("depths")
+        task = str(spec.get("task", "nhop"))
+        dataset_path = str(
+            spec.get(
+                "dataset_path",
+                "data/track_a_test.jsonl" if task == "nhop" else "data/track_b_test.jsonl",
+            )
+        )
+        rows = spec.get("rows")
+
+        if verbose:
+            print(
+                f"\n[heldout_suite {idx + 1}/{len(specs)}] {eval_id} | "
+                f"adapter={adapter_path or '<base>'} | loops={eval_loops} | "
+                f"task={task} | depths={depths or 'all'} | greedy_only={greedy_only}",
+                flush=True,
+            )
+
+        active_model = load_or_swap_lora_adapter(
+            active_model,
+            adapter_path,
+            adapter_name=f"eval_{idx}",
+        )
+        eval_cfg = EvalConfig(
+            run_id=eval_id,
+            model_name=str(spec.get("model_name", EvalConfig().model_name)),
+            adapter_path=str(adapter_path) if adapter_path is not None else None,
+            task=task,
+            dataset_path=dataset_path,
+            eval_loops=eval_loops,
+            max_new_tokens=int(spec.get("max_new_tokens", max_new_tokens)),
+            batch_size=int(eval_batch_size),
+            seed=int(spec.get("seed", 42)),
+            runs_root=str(suite_root),
+        )
+        res = run_baseline_eval(
+            active_model,
+            tokenizer,
+            eval_cfg,
+            rows=rows,
+            depths=depths,
+            max_per_depth=spec.get("max_per_depth", max_per_depth),
+            samples_per_depth=samples_per_depth,
+            eval_batch_size=eval_batch_size,
+            reasoning_effort=reasoning_effort,
+            greedy_only=greedy_only,
+            resume=resume,
+            print_summary=verbose,
+            verbose=verbose,
+        )
+        results[eval_id] = {
+            "eval_id": eval_id,
+            "adapter_path": eval_cfg.adapter_path,
+            "eval_loops": eval_loops,
+            "task": task,
+            "metrics_path": str(res["paths"]["metrics_path"]),
+            "num_rows": len(res["metrics"]),
+            "metrics": res["metrics"],
+        }
+        combined_metrics.extend(res["metrics"])
+        _clear_cuda_cache(torch_mod)
+
+    summary_path = suite_root / "suite_summary.json"
+    atomic_write_json(
+        summary_path,
+        {
+            "eval_root": str(suite_root),
+            "greedy_only": bool(greedy_only),
+            "max_per_depth": max_per_depth,
+            "max_new_tokens": int(max_new_tokens),
+            "runs": results,
+            "all_metrics": combined_metrics,
+        },
+    )
+    return {
+        "model": active_model,
+        "suite_root": suite_root,
+        "summary_path": summary_path,
+        "runs": results,
+        "all_metrics": combined_metrics,
+    }
+
+
+def run_loop_extrapolation_sweep(
+    model: Any,
+    tokenizer: Any,
+    adapter_path: str | Path,
+    *,
+    source_run_id: str = "R2_nhop_L3_squeezed",
+    eval_loops: Sequence[int] = (1, 3, 5, 7),
+    depths: Sequence[int] = (12, 16),
+    dataset_path: str = "data/track_a_test.jsonl",
+    rows: Sequence[dict[str, Any]] | None = None,
+    runs_root: str | Path = "runs",
+    eval_subdir: str = "final_eval",
+    greedy_only: bool = True,
+    eval_batch_size: int = 8,
+    max_per_depth: int | None = 50,
+    max_new_tokens: int = 320,
+    reasoning_effort: str | None = "low",
+    samples_per_depth: int = 3,
+    resume: bool = True,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Evaluate a trained adapter zero-shot across test-time loop counts (e.g. L=1,3,5,7)."""
+    suite_root = Path(runs_root) / eval_subdir
+    suite_root.mkdir(parents=True, exist_ok=True)
+    eval_id = f"extrapolation_{source_run_id}"
+    active_model = load_or_swap_lora_adapter(
+        model,
+        adapter_path,
+        adapter_name="extrapolation",
+    )
+    eval_cfg = EvalConfig(
+        run_id=eval_id,
+        adapter_path=str(adapter_path),
+        task="nhop",
+        dataset_path=dataset_path,
+        eval_loops=[int(L) for L in eval_loops],
+        max_new_tokens=int(max_new_tokens),
+        batch_size=int(eval_batch_size),
+        runs_root=str(suite_root),
+    )
+    res = run_baseline_eval(
+        active_model,
+        tokenizer,
+        eval_cfg,
+        rows=rows,
+        depths=[int(d) for d in depths],
+        max_per_depth=max_per_depth,
+        samples_per_depth=samples_per_depth,
+        eval_batch_size=eval_batch_size,
+        reasoning_effort=reasoning_effort,
+        greedy_only=greedy_only,
+        resume=resume,
+        print_summary=verbose,
+        verbose=verbose,
+    )
+    return {
+        "model": active_model,
+        "eval_id": eval_id,
+        "source_run_id": source_run_id,
+        "paths": res["paths"],
+        "metrics": res["metrics"],
+        "kv_latency_check": res["kv_latency_check"],
     }

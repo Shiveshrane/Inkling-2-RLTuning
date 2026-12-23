@@ -979,3 +979,173 @@ def test_depths_filter_and_kv_latency_check(tmp_path: Path) -> None:
         [1, 3, 5],
     )
     assert "FAIL" in fail_line
+
+
+def test_greedy_only_skips_sampled_generation(tmp_path: Path) -> None:
+    rows = _build_synthetic_dataset()
+    tok = _SubtokenMockTokenizer(pad_token_id=0)
+    greedy_map = {(3, r["prompt"]): f"\\boxed{{{r['ground_truth']}}}" for r in rows}
+    model = _ScriptedLoopedMockModel(tok, greedy_map, {}, initial_loops=3)
+
+    cfg = EvalConfig(run_id="greedy_only_test", eval_loops=[3], pass_k=4, runs_root=str(tmp_path))
+    res = run_baseline_eval(
+        model,
+        tok,
+        cfg,
+        rows=rows,
+        depths=[4],
+        greedy_only=True,
+        print_summary=False,
+        verbose=False,
+    )
+    assert len(model.generate_calls) == 1
+    assert model.generate_calls[0]["do_sample"] is False
+    row = res["metrics"][0]
+    assert row["greedy_only"] is True
+    assert row["pass_at_1"] == pytest.approx(1.0)
+    assert row["pass_at_k"] == pytest.approx(1.0)
+    assert row["sample_accuracy"] is None
+    assert row["sample_format_rate"] is None
+    assert row["sample_mean_tokens"] is None
+    assert row["sample_p90_tokens"] is None
+    assert row["sample_latency_ms_per_problem"] == 0.0
+    assert row["mean_group_reward_std"] == 0.0
+    assert row["nonzero_variance_rate"] == 0.0
+
+    logged_samples = [
+        json.loads(line)
+        for line in res["paths"]["samples_path"].read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert logged_samples and all(s["samples"] == [] for s in logged_samples)
+
+
+def test_discover_swap_heldout_suite_and_extrapolation(tmp_path: Path) -> None:
+    from src.eval_runner import (
+        discover_trained_adapters,
+        load_or_swap_lora_adapter,
+        run_heldout_eval_suite,
+        run_loop_extrapolation_sweep,
+    )
+
+    runs_root = tmp_path / "runs"
+    for rid, L in (("R0_nhop_L3_unconstrained", 3), ("R2_nhop_L3_squeezed", 3)):
+        final_dir = runs_root / rid / "adapters" / "final"
+        final_dir.mkdir(parents=True)
+        (final_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+        (runs_root / rid / "config.json").write_text(
+            json.dumps({"num_loops": L, "task": "nhop"}), encoding="utf-8"
+        )
+    # Fallback to step_0060 when adapters/final is missing
+    step_dir = runs_root / "R1_nhop_L1_squeezed" / "adapters" / "step_0060"
+    step_dir.mkdir(parents=True)
+    (step_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+    discovered = discover_trained_adapters(runs_root)
+    assert [d["run_id"] for d in discovered] == [
+        "R0_nhop_L3_unconstrained",
+        "R1_nhop_L1_squeezed",
+        "R2_nhop_L3_squeezed",
+    ]
+    r1_entry = next(d for d in discovered if d["run_id"] == "R1_nhop_L1_squeezed")
+    assert r1_entry["num_loops"] == 1
+    assert r1_entry["is_final"] is False
+
+    # Build a PEFT-like mock model tracking adapter swap calls
+    rows = [
+        {"id": "d12_0", "task": "nhop", "depth": 12, "prompt": "P12", "ground_truth": "B8"},
+        {"id": "d16_0", "task": "nhop", "depth": 16, "prompt": "P16", "ground_truth": "C4"},
+    ]
+    tok = _SubtokenMockTokenizer(pad_token_id=0)
+    greedy_map = {
+        (L, r["prompt"]): f"\\boxed{{{r['ground_truth']}}}"
+        for L in (1, 3, 5, 7)
+        for r in rows
+    }
+    model = _ScriptedLoopedMockModel(tok, greedy_map, {}, initial_loops=3)
+    model.peft_config = {}
+    model.active_adapter = None
+    model.adapter_events = []
+
+    def _load_adapter(path: str, adapter_name: str = "default", is_trainable: bool = False) -> None:
+        model.peft_config[adapter_name] = path
+        model.adapter_events.append(("load", adapter_name, path, is_trainable))
+
+    def _set_adapter(adapter_name: str) -> None:
+        model.active_adapter = adapter_name
+        model.adapter_events.append(("set", adapter_name))
+
+    def _delete_adapter(adapter_name: str) -> None:
+        model.peft_config.pop(adapter_name, None)
+        model.adapter_events.append(("delete", adapter_name))
+
+    def _disable_layers() -> None:
+        model.adapter_events.append(("disable",))
+
+    def _enable_layers() -> None:
+        model.adapter_events.append(("enable",))
+
+    model.load_adapter = _load_adapter
+    model.set_adapter = _set_adapter
+    model.delete_adapter = _delete_adapter
+    model.disable_adapter_layers = _disable_layers
+    model.enable_adapter_layers = _enable_layers
+
+    # Disabling adapter for base eval works cleanly
+    load_or_swap_lora_adapter(model, None)
+    assert ("disable",) in model.adapter_events
+
+    specs = [
+        {
+            "eval_id": "base",
+            "adapter_path": None,
+            "eval_loops": [1, 3],
+            "depths": [12],
+            "task": "nhop",
+            "rows": rows,
+        },
+        {
+            "eval_id": "R2_nhop_L3_squeezed",
+            "adapter_path": str(runs_root / "R2_nhop_L3_squeezed" / "adapters" / "final"),
+            "eval_loops": [3],
+            "depths": [12, 16],
+            "task": "nhop",
+            "rows": rows,
+        },
+    ]
+    suite = run_heldout_eval_suite(
+        model,
+        tok,
+        specs,
+        runs_root=runs_root,
+        eval_subdir="final_eval",
+        greedy_only=True,
+        eval_batch_size=2,
+        max_per_depth=2,
+        resume=False,
+        verbose=False,
+    )
+    assert suite["summary_path"].exists()
+    assert set(suite["runs"].keys()) == {"base", "R2_nhop_L3_squeezed"}
+    assert len(suite["all_metrics"]) == 4  # base(L1,L3 x d12) + R2(L3 x d12,d16)
+
+    extrap = run_loop_extrapolation_sweep(
+        model,
+        tok,
+        runs_root / "R2_nhop_L3_squeezed" / "adapters" / "final",
+        source_run_id="R2_nhop_L3_squeezed",
+        eval_loops=(1, 3, 5, 7),
+        depths=(12, 16),
+        rows=rows,
+        runs_root=runs_root,
+        eval_subdir="final_eval",
+        greedy_only=True,
+        eval_batch_size=2,
+        max_per_depth=2,
+        resume=False,
+        verbose=False,
+    )
+    assert len(extrap["metrics"]) == 8  # 4 loops x 2 depths
+    assert sorted({m["num_loops"] for m in extrap["metrics"]}) == [1, 3, 5, 7]
+    assert extrap["paths"]["metrics_path"].exists()
+
