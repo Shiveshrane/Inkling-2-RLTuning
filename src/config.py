@@ -124,6 +124,14 @@ def default_budget_curriculum(
 
 
 _PRESETS: dict[str, dict[str, Any]] = {
+    "R0_nhop_L1_unconstrained": {
+        "task": "nhop",
+        "num_loops": 1,
+        "unconstrained": True,
+        "max_steps": 45,
+        "train_data_path": "data/track_a_train.jsonl",
+        "val_data_path": "data/track_a_val.jsonl",
+    },
     "R0_nhop_L3_unconstrained": {
         "task": "nhop",
         "num_loops": 3,

@@ -1013,6 +1013,7 @@ def run_baseline_eval(
 
 
 DEFAULT_MATRIX_RUN_IDS: tuple[str, ...] = (
+    "R0_nhop_L1_unconstrained",
     "R0_nhop_L3_unconstrained",
     "R1_nhop_L1_squeezed",
     "R2_nhop_L3_squeezed",

@@ -20,6 +20,12 @@ _RUN_STYLES: dict[str, dict[str, Any]] = {
     "base": {"label": "Base (untuned)", "color": "#6c757d", "ls": "--", "marker": "s"},
     "base_L1": {"label": "Base (L=1)", "color": "#adb5bd", "ls": "--", "marker": "s"},
     "base_L3": {"label": "Base (L=3)", "color": "#6c757d", "ls": "--", "marker": "o"},
+    "R0_nhop_L1_unconstrained": {
+        "label": "R0 (L=1, unconstrained)",
+        "color": "#74b816",
+        "ls": "--",
+        "marker": "v",
+    },
     "R0_nhop_L3_unconstrained": {
         "label": "R0 (L=3, unconstrained)",
         "color": "#2b8a3e",
@@ -103,6 +109,7 @@ def plot_training_curves(
         list(run_ids)
         if run_ids is not None
         else [
+            "R0_nhop_L1_unconstrained",
             "R0_nhop_L3_unconstrained",
             "R1_nhop_L1_squeezed",
             "R2_nhop_L3_squeezed",
@@ -448,6 +455,7 @@ def export_compression_transcripts(
         "R2_nhop_L3_squeezed",
         "R1_nhop_L1_squeezed",
         "R0_nhop_L3_unconstrained",
+        "R0_nhop_L1_unconstrained",
     ),
 ) -> Path | None:
     """Export qualitative CoT compression transcripts across saved checkpoints."""

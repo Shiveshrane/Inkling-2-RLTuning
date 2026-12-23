@@ -93,8 +93,10 @@ class _MockLoopedModel:
             else int(self.config.text_config.loop_config["num_passes"])
         )
         exit_layer = self.layers[self._core_end - 1]
+        mid_layer = self.layers[11]
         last = None
         for p in range(n_passes):
+            mid_layer.forward_pass(batch_size, seq_len, p)
             last = exit_layer.forward_pass(batch_size, seq_len, p)
         return {"hidden_states": last}
 
@@ -158,7 +160,9 @@ def test_find_extract_save_and_load_loop_residuals(tmp_path: Path) -> None:
     tok = _MockTokenizer()
     payload = extract_loop_residuals(model, tok, rows, num_loops=4, batch_size=2)
     assert payload["activations"].shape == (5, 4, 12)
+    assert payload["block2_activations"].shape == (5, 4, 12)
     assert payload["core_exit_layer_idx"] == 17
+    assert payload["core_mid_layer_idx"] == 11
     # Last-token signature per loop pass
     assert np.allclose(payload["activations"][:, :, 0], np.array([[100, 101, 102, 103]] * 5))
     # Original state restored
@@ -172,6 +176,7 @@ def test_find_extract_save_and_load_loop_residuals(tmp_path: Path) -> None:
     loaded = load_probe_activations(tmp_path, "test_tag")
     assert loaded["activations"].dtype == np.float32
     assert loaded["activations"].shape == (5, 4, 12)
+    assert loaded["block2_activations"].shape == (5, 4, 12)
     assert np.allclose(loaded["activations"], payload["activations"], atol=0.1)
 
     # Loud error when hook call count mismatches num_loops

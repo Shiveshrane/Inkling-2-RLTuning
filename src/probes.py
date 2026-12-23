@@ -150,6 +150,24 @@ def find_loop_core_exit_module(model: Any) -> tuple[Any, int]:
     return layers[exit_idx], exit_idx
 
 
+def find_loop_core_mid_module(model: Any) -> tuple[Any, int] | None:
+    """Return ``(block2_exit_module, idx)`` at midpoint of core (e.g. layer 11 for 6..18)."""
+    bounds = _extract_core_bounds(model)
+    if bounds is None:
+        return None
+    core_start, core_end = bounds
+    if core_end - core_start < 2:
+        return None
+    layer_info = _find_decoder_layers(model)
+    if layer_info is None:
+        return None
+    _, layers = layer_info
+    mid_idx = core_start + (core_end - core_start) // 2 - 1
+    if mid_idx < 0 or mid_idx >= len(layers) or mid_idx == core_end - 1:
+        return None
+    return layers[mid_idx], mid_idx
+
+
 def _extract_last_token_float32_numpy(output: Any) -> np.ndarray:
     """Extract last-token hidden states as float32 numpy array of shape (batch, hidden_dim)."""
     hidden = output[0] if isinstance(output, (tuple, list)) and output else output
@@ -237,11 +255,32 @@ def extract_loop_residuals(
         eval_fn()
 
     batch_passes: list[np.ndarray] = []
+    block2_passes: list[np.ndarray] = []
 
     def _hook(_module: Any, _inputs: Any, output: Any) -> None:
         batch_passes.append(_extract_last_token_float32_numpy(output))
 
+    def _hook_b2(_module: Any, _inputs: Any, output: Any) -> None:
+        block2_passes.append(_extract_last_token_float32_numpy(output))
+
     collected_batches: list[np.ndarray] = []
+    collected_b2_batches: list[np.ndarray] = []
+    b2_valid = True
+    b2_layer_idx: int | None = None
+    b2_handle: Any | None = None
+
+    mid_info = find_loop_core_mid_module(model)
+    if mid_info is not None:
+        b2_mod, b2_idx = mid_info
+        b2_reg = getattr(b2_mod, "register_forward_hook", None)
+        if callable(b2_reg):
+            b2_layer_idx = b2_idx
+            b2_handle = b2_reg(_hook_b2)
+        else:
+            b2_valid = False
+    else:
+        b2_valid = False
+
     handle = register_hook(_hook)
     ctx = torch_mod.inference_mode() if torch_mod is not None else nullcontext()
 
@@ -251,6 +290,7 @@ def extract_loop_residuals(
             for start in range(0, len(prompts), batch_size):
                 batch_prompts = prompts[start : start + batch_size]
                 batch_passes.clear()
+                block2_passes.clear()
 
                 tok_kwargs: dict[str, Any] = {"padding": True}
                 if use_torch:
@@ -277,8 +317,14 @@ def extract_loop_residuals(
                 # (num_loops, batch, hidden_dim) -> (batch, num_loops, hidden_dim)
                 stacked = np.stack(batch_passes, axis=1)
                 collected_batches.append(stacked)
+                if b2_valid and len(block2_passes) == int(num_loops):
+                    collected_b2_batches.append(np.stack(block2_passes, axis=1))
+                else:
+                    b2_valid = False
     finally:
         handle.remove()
+        if b2_handle is not None:
+            b2_handle.remove()
         set_num_loops(model, initial_loops)
         if hasattr(text_tok, "padding_side"):
             try:
@@ -297,7 +343,7 @@ def extract_loop_residuals(
 
     activations = np.concatenate(collected_batches, axis=0).astype(np.float32, copy=False)
     depth = int(rows[0].get("depth", len(rows[0].get("intermediate_states", [])) - 1))
-    return {
+    result: dict[str, Any] = {
         "activations": activations,
         "num_loops": int(num_loops),
         "depth": depth,
@@ -305,6 +351,12 @@ def extract_loop_residuals(
         "intermediate_states": [list(r.get("intermediate_states", [])) for r in rows],
         "core_exit_layer_idx": int(layer_idx),
     }
+    if b2_valid and collected_b2_batches:
+        result["block2_activations"] = np.concatenate(collected_b2_batches, axis=0).astype(
+            np.float32, copy=False
+        )
+        result["core_mid_layer_idx"] = int(b2_layer_idx) if b2_layer_idx is not None else -1
+    return result
 
 
 def save_probe_activations(
@@ -319,7 +371,10 @@ def save_probe_activations(
     meta_path = out_dir / f"{tag}_meta.json"
 
     arr = np.asarray(payload["activations"], dtype=np.float16)
-    np.savez_compressed(npz_path, activations=arr)
+    arrays: dict[str, np.ndarray] = {"activations": arr}
+    if payload.get("block2_activations") is not None:
+        arrays["block2_activations"] = np.asarray(payload["block2_activations"], dtype=np.float16)
+    np.savez_compressed(npz_path, **arrays)
 
     meta = {
         "tag": tag,
@@ -328,6 +383,8 @@ def save_probe_activations(
         "ids": list(payload["ids"]),
         "intermediate_states": [list(s) for s in payload["intermediate_states"]],
         "core_exit_layer_idx": int(payload.get("core_exit_layer_idx", -1)),
+        "core_mid_layer_idx": payload.get("core_mid_layer_idx"),
+        "has_block2_activations": "block2_activations" in arrays,
         "shape": list(arr.shape),
         "dtype": "float16",
     }
@@ -342,11 +399,19 @@ def load_probe_activations(output_dir: str | Path, tag: str) -> dict[str, Any]:
     meta_path = out_dir / f"{tag}_meta.json"
     with np.load(npz_path) as data:
         activations = np.asarray(data["activations"], dtype=np.float32)
+        block2_activations = (
+            np.asarray(data["block2_activations"], dtype=np.float32)
+            if "block2_activations" in data.files
+            else None
+        )
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    return {
+    out: dict[str, Any] = {
         **meta,
         "activations": activations,
     }
+    if block2_activations is not None:
+        out["block2_activations"] = block2_activations
+    return out
 
 
 def _fit_predict_factor_probe(

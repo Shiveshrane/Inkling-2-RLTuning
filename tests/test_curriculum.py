@@ -68,6 +68,7 @@ def test_eval_config_serialization_roundtrip(tmp_path: Path) -> None:
 def test_all_six_presets_valid() -> None:
     presets = RunConfig.preset_ids()
     assert presets == [
+        "R0_nhop_L1_unconstrained",
         "R0_nhop_L3_unconstrained",
         "R1_nhop_L1_squeezed",
         "R2_nhop_L3_squeezed",
@@ -75,6 +76,11 @@ def test_all_six_presets_valid() -> None:
         "R4_trackB_L1_squeezed",
         "R5_trackB_L3_squeezed",
     ]
+    r0_l1 = RunConfig.from_preset("R0_nhop_L1_unconstrained")
+    assert r0_l1.unconstrained is True
+    assert r0_l1.num_loops == 1
+    assert r0_l1.max_steps == 45
+    assert r0_l1.stage_for_step(0).lam == 0.0
     r0 = RunConfig.from_preset("R0_nhop_L3_unconstrained")
     assert r0.unconstrained is True
     assert r0.stage_for_step(0).lam == 0.0
