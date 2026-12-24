@@ -251,13 +251,13 @@ def plot_systems_pareto(
     eval_root: str | Path,
     output_path: str | Path,
 ) -> Path | None:
-    """Plot (a) Accuracy vs. Mean CoT Tokens and (b) Accuracy vs. Wall-Clock Latency (ms)."""
+    """Plot (a) Depth vs. A100 Wall-Clock Latency and (b) Hard-Depth Accuracy vs. Latency."""
     rows = [r for r in _collect_eval_rows(eval_root) if r.get("task", "nhop") == "nhop"]
     if not rows:
         return None
 
-    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.5), constrained_layout=True)
-    ax_tok, ax_lat = axes
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.5), constrained_layout=True)
+    ax_curve, ax_pareto = axes
 
     by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
@@ -266,32 +266,85 @@ def plot_systems_pareto(
             key = f"base_L{int(r.get('num_loops', 0))}"
         by_run[key].append(r)
 
+    all_depths = sorted({int(r["depth"]) for r in rows})
+    hard_depths = [d for d in all_depths if d >= 12] or all_depths[-2:]
+
     for key in sorted(by_run.keys()):
-        pts = by_run[key]
+        pts = sorted(by_run[key], key=lambda r: int(r["depth"]))
         style = _style_for_run(key)
-        toks = [float(p["mean_tokens"]) for p in pts]
-        lats = [float(p["latency_ms_per_problem"]) for p in pts]
+        depths = [int(p["depth"]) for p in pts]
+        lats_sec = [float(p["latency_ms_per_problem"]) / 1000.0 for p in pts]
+        ax_curve.plot(
+            depths,
+            lats_sec,
+            label=style["label"],
+            color=style["color"],
+            linestyle=style["ls"],
+            marker=style["marker"],
+            linewidth=2.0,
+            markersize=6,
+        )
+
+    ax_curve.axvline(14, color="#868e96", linestyle=":", linewidth=1.2)
+    y_lo, y_hi = ax_curve.get_ylim()
+    ax_curve.text(14.2, y_lo + (y_hi - y_lo) * 0.05, "OOD", fontsize=8, color="#495057")
+    ax_curve.set_xlabel("Hop Depth (d)")
+    ax_curve.set_ylabel("A100 Wall-Clock Latency (s / problem)")
+    ax_curve.set_title("(a) Depth vs. Wall-Clock Latency")
+    ax_curve.grid(True, alpha=0.25)
+    ax_curve.legend(frameon=True, fontsize=8.3, loc="upper left")
+
+    # Panel (b): Hard-depth (d >= 12) Pareto frontier with clean non-overlapping labels.
+    label_offsets: dict[tuple[str, int], tuple[float, float]] = {
+        ("R1_nhop_L1_squeezed", 12): (-10, -14),
+        ("R1_nhop_L1_squeezed", 16): (-10, 8),
+        ("R2_nhop_L3_squeezed", 12): (6, -12),
+        ("R2_nhop_L3_squeezed", 16): (6, -12),
+        ("base_L1", 12): (6, 4),
+        ("base_L1", 16): (6, 4),
+        ("base_L3", 12): (-30, 5),
+        ("base_L3", 16): (-30, 5),
+        ("R0_nhop_L3_unconstrained", 12): (-30, 5),
+        ("R0_nhop_L3_unconstrained", 16): (-30, 10),
+    }
+
+    for key in sorted(by_run.keys()):
+        pts = [p for p in by_run[key] if int(p["depth"]) in hard_depths]
+        if not pts:
+            continue
+        style = _style_for_run(key)
+        lats_sec = [float(p["latency_ms_per_problem"]) / 1000.0 for p in pts]
         accs = [100.0 * float(p["pass_at_1"]) for p in pts]
         depths = [int(p["depth"]) for p in pts]
+        ax_pareto.scatter(
+            lats_sec,
+            accs,
+            label=style["label"],
+            color=style["color"],
+            marker=style["marker"],
+            s=75,
+            alpha=0.92,
+            zorder=4,
+        )
+        for lat, acc, d in zip(lats_sec, accs, depths):
+            dx, dy = label_offsets.get((key, d), (5, 4))
+            ax_pareto.annotate(
+                f"d={d}",
+                (lat, acc),
+                textcoords="offset points",
+                xytext=(dx, dy),
+                fontsize=7.5,
+                color="#343a40",
+            )
 
-        ax_tok.scatter(toks, accs, label=style["label"], color=style["color"], marker=style["marker"], s=65, alpha=0.9)
-        ax_lat.scatter(lats, accs, label=style["label"], color=style["color"], marker=style["marker"], s=65, alpha=0.9)
-        for t, lat, a, d in zip(toks, lats, accs, depths):
-            ax_tok.annotate(f"d={d}", (t, a), textcoords="offset points", xytext=(4, 3), fontsize=6.5, color="#495057")
-            ax_lat.annotate(f"d={d}", (lat, a), textcoords="offset points", xytext=(4, 3), fontsize=6.5, color="#495057")
+    ax_pareto.set_xlabel("A100 Wall-Clock Latency (s / problem)")
+    ax_pareto.set_ylabel("Held-Out Greedy Accuracy (%)")
+    ax_pareto.set_title(f"(b) Hard-Depth Pareto ({', '.join(f'd={d}' for d in hard_depths)})")
+    ax_pareto.set_ylim(-6, 110)
+    ax_pareto.grid(True, alpha=0.25)
+    ax_pareto.legend(frameon=True, fontsize=8.0, loc="center left")
 
-    for ax in (ax_tok, ax_lat):
-        ax.set_ylabel("Held-Out Greedy Accuracy (%)")
-        ax.set_ylim(-2, 108)
-        ax.grid(True, alpha=0.25)
-
-    ax_tok.set_xlabel("Mean Generated CoT Tokens")
-    ax_tok.set_title("(a) Accuracy vs. Token Budget")
-    ax_lat.set_xlabel("Wall-Clock Latency (ms / problem)")
-    ax_lat.set_title("(b) Accuracy vs. A100 Latency")
-    ax_lat.legend(frameon=True, fontsize=8.5)
-
-    fig.suptitle("Systems Pareto Frontier (Accuracy vs. Tokens & Latency)", fontsize=12, fontweight="bold")
+    fig.suptitle("Systems Latency Paradox: Token Compression vs. Per-Pass Decode Cost", fontsize=12, fontweight="bold")
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=300, bbox_inches="tight")

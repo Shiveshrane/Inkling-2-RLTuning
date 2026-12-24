@@ -31,10 +31,10 @@ To prevent length collapse on hard problems, length penalties are strictly gated
 - Valid `\boxed{}`, wrong answer: `0.1`
 - Correct answer: $1.0 - \min(0.5,\; \lambda \cdot \max(0, \text{tokens} - B)) \in [0.5, 1.0]$
 
-Every correct answer strictly outscores every wrong answer regardless of length. Across 240 GRPO steps, `BudgetCurriculumCallback` tightens the target token budget in three phases:
-- **Phase A (steps 0–79):** $B = 180$, $\lambda = 0.002$
-- **Phase B (steps 80–159):** $B = 80$, $\lambda = 0.005$
-- **Phase C (steps 160–239):** $B = 25$, $\lambda = 0.010$
+Every correct answer strictly outscores every wrong answer regardless of length. Across 90 GRPO steps (`lr=4e-5`, `beta=0.01`, attention-only 4-bit QLoRA `r=16, alpha=32`), `BudgetCurriculumCallback` tightens the target token budget and generation cap in three phases:
+- **Phase A (steps 0–24):** $B = 160$, cap $= 320$ tokens
+- **Phase B (steps 25–59):** $B = 80$, cap $= 288$ tokens
+- **Phase C (steps 60–89):** $B = 25$, cap $= 224$ tokens
 
 ### Experimental Matrix
 | Run ID | Track | Train Loops ($L$) | Reward Regime | Role |
@@ -61,12 +61,18 @@ Every correct answer strictly outscores every wrong answer regardless of length.
 │   ├── tasks.py                   # Track A (N-hop) & Track B (Countdown) generator
 │   ├── rewards.py                 # Boxed parser, verifiers, anti-collapse GRPO reward
 │   ├── model_loader.py            # Unsloth FastModel 4-bit loader + verified loop setter
-│   └── eval_runner.py             # Pass@k, exact token stats, latency, VRAM & SFT gate
+│   ├── train_grpo.py              # Progressive-curriculum GRPOTrainer runner & callbacks
+│   ├── eval_runner.py             # Held-out suite, latency/VRAM, SFT gate & loop sweeps
+│   ├── probes.py                  # Dual-layer residual-stream extraction & Ridge LOOCV probes
+│   └── plotting.py                # 300-DPI Agg figures & CoT compression transcripts
 ├── tests/                         # 100% CPU-only pytest suite (zero GPU imports)
 └── notebooks/
     ├── 01_envs_and_audit.ipynb    # Free CPU: dataset generation & pytest audit
     ├── 02_verify_loops.ipynb      # A100: loop-count latency/logit verification gate
-    └── 02_baseline_eval.ipynb     # A100: zero-shot calibration across L in [1, 3, 5]
+    ├── 02_baseline_eval.ipynb     # A100: zero-shot calibration across L in [1, 3, 5]
+    ├── 03_train_grpo.ipynb        # A100: parameterized GRPO launcher (R0, R1, R2, ...)
+    ├── 04_eval_and_probes.ipynb   # A100: held-out eval, extrapolation & probe extraction
+    └── 05_plots_and_analysis.ipynb# Free CPU: Ridge probe fitting & 300-DPI paper plots
 ```
 
 ---
