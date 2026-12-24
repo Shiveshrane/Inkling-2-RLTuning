@@ -369,6 +369,7 @@ def plot_probe_heatmaps(
     if not results:
         return None
 
+    base_key = next((k for k in results if k.startswith("base")), None)
     r0_key = next((k for k in results if "R0" in k), None)
     r2_key = next((k for k in results if "R2" in k), None)
     if r0_key and r2_key:
@@ -377,20 +378,30 @@ def plot_probe_heatmaps(
             ("digit_acc", f"Digit Probe (chance={100.0 * float(r2_res['chance_digit']):.1f}%)"),
             ("letter_acc", f"Letter Probe (chance={100.0 * float(r2_res['chance_letter']):.1f}%)"),
         ]
-        col_titles = [r0_key, r2_key, "Delta (R2 - R0) pp"]
+        col_titles = (
+            [base_key, r0_key, r2_key, "Delta (R2 - R0) pp"]
+            if base_key
+            else [r0_key, r2_key, "Delta (R2 - R0) pp"]
+        )
         hop_labels = list(r2_res["hop_labels"])
         loop_labels = list(r2_res["loop_labels"])
-        ncols = 3
-        fig, axes = plt.subplots(2, ncols, figsize=(4.5 * ncols, 6.8), constrained_layout=True)
+        ncols = len(col_titles)
+        fig, axes = plt.subplots(2, ncols, figsize=(4.3 * ncols, 6.8), constrained_layout=True)
 
         for r_idx, (metric_key, metric_label) in enumerate(row_specs):
             m0 = np.asarray(r0_res[metric_key], dtype=np.float64) * 100.0
             m2 = np.asarray(r2_res[metric_key], dtype=np.float64) * 100.0
-            matrices = [
-                (m0, "viridis", 0.0, 100.0, False),
-                (m2, "viridis", 0.0, 100.0, False),
-                (m2 - m0, "RdBu_r", -40.0, 40.0, True),
-            ]
+            matrices: list[tuple[np.ndarray, str, float, float, bool]] = []
+            if base_key:
+                mb = np.asarray(results[base_key][metric_key], dtype=np.float64) * 100.0
+                matrices.append((mb, "viridis", 0.0, 100.0, False))
+            matrices.extend(
+                [
+                    (m0, "viridis", 0.0, 100.0, False),
+                    (m2, "viridis", 0.0, 100.0, False),
+                    (m2 - m0, "RdBu_r", -40.0, 40.0, True),
+                ]
+            )
             for c_idx, (mat, cmap, vmin, vmax, is_delta) in enumerate(matrices):
                 ax = axes[r_idx, c_idx]
                 im = ax.imshow(mat, aspect="auto", cmap=cmap, vmin=vmin, vmax=vmax)

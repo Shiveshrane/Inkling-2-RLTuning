@@ -96,12 +96,20 @@ def test_generate_all_figures_full_and_partial(tmp_path: Path) -> None:
         for depth, acc, tok in ((12, min(1.0, 0.7 + 0.05 * L), 110 - 5 * L), (16, min(1.0, 0.5 + 0.07 * L), 150 - 6 * L)):
             extrap_logger.append({"num_loops": L, "depth": depth, "pass_at_1": acc, "mean_tokens": tok})
 
-    # 4. Probe summary (R0 & R2)
+    # 4. Probe summary (base_L3, R0 & R2 -> 4-column heatmap)
     probe_root = eval_root / "probes"
     atomic_write_json(
         probe_root / "probe_summary.json",
         {
             "results": {
+                "base_L3": {
+                    "hop_labels": ["s_0", "s_1", "s_2"],
+                    "loop_labels": ["Loop 1", "Loop 2", "Loop 3"],
+                    "digit_acc": [[0.78, 0.11, 0.10], [0.82, 0.22, 0.11], [0.88, 0.28, 0.14]],
+                    "letter_acc": [[0.68, 0.04, 0.04], [0.72, 0.12, 0.05], [0.78, 0.18, 0.05]],
+                    "chance_digit": 1.0 / 9.0,
+                    "chance_letter": 1.0 / 26.0,
+                },
                 "R0_nhop_L3_unconstrained": {
                     "hop_labels": ["s_0", "s_1", "s_2"],
                     "loop_labels": ["Loop 1", "Loop 2", "Loop 3"],
@@ -146,6 +154,7 @@ def test_phase6_notebooks_structure() -> None:
         "run_heldout_eval_suite",
         "run_loop_extrapolation_sweep",
         "run_probe_suite",
+        "extract_only=True",
         "GREEDY_ONLY = True",
         "RESUME = True",
         "AUTO_SHUTDOWN = True",
@@ -156,7 +165,7 @@ def test_phase6_notebooks_structure() -> None:
 
     nb05 = json.loads((REPO_ROOT / "notebooks" / "05_plots_and_analysis.ipynb").read_text(encoding="utf-8"))
     code05 = "\n".join("".join(c["source"]) for c in nb05["cells"] if c["cell_type"] == "code")
-    for token in ("generate_all_figures", "resolve_runs_root", "Image("):
+    for token in ("fit_saved_probe_activations", "generate_all_figures", "resolve_runs_root", "Image("):
         assert token in code05, f"Missing {token!r} in notebooks/05_plots_and_analysis.ipynb"
     assert "pip install" not in code05
     assert "unsloth" not in code05.lower()

@@ -16,6 +16,7 @@ from src.probes import (
     DIGIT_TO_IDX,
     extract_loop_residuals,
     find_loop_core_exit_module,
+    fit_saved_probe_activations,
     generate_probe_dataset,
     load_probe_activations,
     run_probe_suite,
@@ -251,3 +252,38 @@ def test_run_probe_suite_end_to_end_and_cache_resume(tmp_path: Path) -> None:
         verbose=False,
     )
     assert "R2_nhop_L3_squeezed" in res2["results"]
+
+
+def test_extract_only_and_fit_saved_probe_activations_cpu(tmp_path: Path) -> None:
+    model = _MockLoopedModel(num_passes=3, hidden_dim=64)
+    tok = _MockTokenizer()
+    specs = [
+        {"tag": "base_L3", "adapter_path": None, "num_loops": 3},
+        {"tag": "R2_nhop_L3_squeezed", "adapter_path": None, "num_loops": 3},
+    ]
+
+    ext = run_probe_suite(
+        model,
+        tok,
+        specs,
+        runs_root=tmp_path,
+        depth=2,
+        num_samples=20,
+        batch_size=8,
+        extract_only=True,
+        resume=True,
+        verbose=False,
+    )
+    assert ext["summary_path"] is None
+    assert ext["extracted_tags"] == ["base_L3", "R2_nhop_L3_squeezed"]
+    assert not (ext["probe_root"] / "probe_summary.json").exists()
+
+    fitted = fit_saved_probe_activations(
+        runs_root=tmp_path,
+        fit_block2=True,
+        resume=False,
+        verbose=False,
+    )
+    assert fitted["summary_path"] is not None and fitted["summary_path"].exists()
+    assert set(fitted["results"].keys()) == {"base_L3", "R2_nhop_L3_squeezed"}
+    assert "block2" in fitted["results"]["R2_nhop_L3_squeezed"]

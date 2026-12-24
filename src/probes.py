@@ -414,23 +414,46 @@ def load_probe_activations(output_dir: str | Path, tag: str) -> dict[str, Any]:
     return out
 
 
-def _fit_predict_factor_probe(
+def _standardize_and_project(
     X_train: np.ndarray,
-    y_train: np.ndarray,
     X_test: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Standardize on train split and apply exact orthogonal thin SVD when H > N.
+
+    For L2-regularized linear classifiers (LogisticRegression), rotating standardized
+    features into the row space of X_train via thin SVD ``X_train = U S V^T`` is
+    mathematically exact (``||V^T w||_2^2 == ||w||_2^2``) with zero test leakage and
+    reduces high-dimensional hidden states (e.g. 2304 -> 300) for ~100x faster CV.
+    """
+    from sklearn.preprocessing import StandardScaler
+
+    scaler = StandardScaler()
+    X_tr = np.asarray(scaler.fit_transform(X_train), dtype=np.float64)
+    X_te = np.asarray(scaler.transform(X_test), dtype=np.float64)
+    n_train, hidden_dim = X_tr.shape
+    if hidden_dim > n_train and n_train >= 2:
+        U, S, Vt = np.linalg.svd(X_tr, full_matrices=False)
+        Z_tr = U * S
+        Z_te = X_te @ Vt.T
+        return Z_tr, Z_te
+    return X_tr, X_te
+
+
+def _fit_predict_factor_probe(
+    Z_train: np.ndarray,
+    y_train: np.ndarray,
+    Z_test: np.ndarray,
     *,
     c_grid: Sequence[float],
     seed: int,
 ) -> tuple[np.ndarray, float]:
-    """Fit StandardScaler + L2 LogisticRegression selecting C via 3-fold CV when feasible."""
+    """Fit L2 LogisticRegression on pre-standardized features, selecting C via 3-fold CV."""
     from sklearn.linear_model import LogisticRegression
     from sklearn.model_selection import StratifiedKFold, cross_val_score
-    from sklearn.pipeline import make_pipeline
-    from sklearn.preprocessing import StandardScaler
 
     unique_classes = np.unique(y_train)
     if len(unique_classes) < 2:
-        pred = np.full(len(X_test), unique_classes[0], dtype=y_train.dtype)
+        pred = np.full(len(Z_test), unique_classes[0], dtype=y_train.dtype)
         return pred, float(c_grid[0])
 
     counts = Counter(y_train.tolist())
@@ -440,23 +463,17 @@ def _fit_predict_factor_probe(
         best_c = float(c_grid[0])
         best_score = -1.0
         for c_val in c_grid:
-            pipe = make_pipeline(
-                StandardScaler(),
-                LogisticRegression(C=float(c_val), max_iter=500, random_state=seed),
-            )
-            score = float(np.mean(cross_val_score(pipe, X_train, y_train, cv=cv, scoring="accuracy")))
+            clf = LogisticRegression(C=float(c_val), max_iter=500, random_state=seed)
+            score = float(np.mean(cross_val_score(clf, Z_train, y_train, cv=cv, scoring="accuracy")))
             if score > best_score:
                 best_score = score
                 best_c = float(c_val)
     else:
         best_c = 0.1 if 0.1 in c_grid else float(c_grid[0])
 
-    model = make_pipeline(
-        StandardScaler(),
-        LogisticRegression(C=best_c, max_iter=500, random_state=seed),
-    )
-    model.fit(X_train, y_train)
-    return model.predict(X_test), best_c
+    model = LogisticRegression(C=best_c, max_iter=500, random_state=seed)
+    model.fit(Z_train, y_train)
+    return model.predict(Z_test), best_c
 
 
 def train_factored_hop_probes(
@@ -510,8 +527,10 @@ def train_factored_hop_probes(
     selected_c: list[list[dict[str, float]]] = []
 
     for l_idx in range(num_loops):
-        X_train = arr[train_idx, l_idx, :]
-        X_test = arr[test_idx, l_idx, :]
+        Z_train, Z_test = _standardize_and_project(
+            arr[train_idx, l_idx, :],
+            arr[test_idx, l_idx, :],
+        )
         d_row: list[float] = []
         l_row: list[float] = []
         j_row: list[float] = []
@@ -521,10 +540,10 @@ def train_factored_hop_probes(
             y_l_train, y_l_test = letters[train_idx, k], letters[test_idx, k]
 
             pred_d, best_cd = _fit_predict_factor_probe(
-                X_train, y_d_train, X_test, c_grid=c_grid, seed=seed
+                Z_train, y_d_train, Z_test, c_grid=c_grid, seed=seed
             )
             pred_l, best_cl = _fit_predict_factor_probe(
-                X_train, y_l_train, X_test, c_grid=c_grid, seed=seed
+                Z_train, y_l_train, Z_test, c_grid=c_grid, seed=seed
             )
             ok_d = pred_d == y_d_test
             ok_l = pred_l == y_l_test
@@ -556,6 +575,127 @@ def train_factored_hop_probes(
     }
 
 
+def _print_probe_table(tag: str, probe_res: Mapping[str, Any], label: str = "Block 3 (core exit)") -> None:
+    hops = list(probe_res["hop_labels"])
+    loops = list(probe_res["loop_labels"])
+    d_mat = probe_res["digit_acc"]
+    l_mat = probe_res["letter_acc"]
+    hdr = " | ".join(f"{h:>5}" for h in hops)
+    print(
+        f"\n[probes] {tag} — {label} "
+        f"(digit chance={100.0 * float(probe_res['chance_digit']):.1f}%, "
+        f"letter chance={100.0 * float(probe_res['chance_letter']):.1f}%):",
+        flush=True,
+    )
+    print(f"  Digit%   | {hdr}", flush=True)
+    for l_name, row in zip(loops, d_mat):
+        vals = " | ".join(f"{100.0 * float(v):5.1f}" for v in row)
+        print(f"  {l_name:<8} | {vals}", flush=True)
+    print(f"  Letter%  | {hdr}", flush=True)
+    for l_name, row in zip(loops, l_mat):
+        vals = " | ".join(f"{100.0 * float(v):5.1f}" for v in row)
+        print(f"  {l_name:<8} | {vals}", flush=True)
+
+
+def fit_saved_probe_activations(
+    runs_root: str | Path = "runs",
+    probe_subdir: str = "final_eval/probes",
+    *,
+    tags: Sequence[str] | None = None,
+    seed: int = 42,
+    test_size: float = 0.25,
+    c_grid: Sequence[float] = (0.01, 0.1, 1.0),
+    fit_block2: bool = True,
+    resume: bool = False,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Fit factored linear probes purely on CPU from saved ``*_activations.npz`` files."""
+    probe_root = Path(runs_root) / probe_subdir
+    if not probe_root.exists():
+        return {"probe_root": probe_root, "summary_path": None, "results": {}}
+
+    if tags is None:
+        discovered_tags = sorted(
+            p.name[: -len("_activations.npz")]
+            for p in probe_root.glob("*_activations.npz")
+            if (probe_root / f"{p.name[: -len('_activations.npz')]}_meta.json").exists()
+        )
+    else:
+        discovered_tags = list(tags)
+
+    if not discovered_tags:
+        return {"probe_root": probe_root, "summary_path": None, "results": {}}
+
+    suite_results: dict[str, Any] = {}
+    depth_val: int | None = None
+    num_samples_val: int | None = None
+
+    for idx, tag in enumerate(discovered_tags):
+        res_path = probe_root / f"{tag}_probe_results.json"
+        if resume and res_path.exists():
+            probe_res = json.loads(res_path.read_text(encoding="utf-8"))
+            suite_results[tag] = probe_res
+            depth_val = int(probe_res.get("depth", depth_val or 0))
+            num_samples_val = int(probe_res.get("num_train", 0)) + int(probe_res.get("num_test", 0))
+            if verbose:
+                print(f"[probes-cpu {idx + 1}/{len(discovered_tags)}] {tag}: loaded cached {res_path.name}", flush=True)
+                _print_probe_table(tag, probe_res)
+            continue
+
+        if verbose:
+            print(f"[probes-cpu {idx + 1}/{len(discovered_tags)}] {tag}: fitting factored probes on CPU...", flush=True)
+        payload = load_probe_activations(probe_root, tag)
+        depth_val = int(payload["depth"])
+        num_samples_val = int(payload["activations"].shape[0])
+
+        probe_res = train_factored_hop_probes(
+            payload["activations"],
+            payload["intermediate_states"],
+            test_size=test_size,
+            seed=seed,
+            c_grid=c_grid,
+        )
+        probe_res["tag"] = tag
+        probe_res["core_exit_layer_idx"] = int(payload.get("core_exit_layer_idx", -1))
+
+        if fit_block2 and payload.get("block2_activations") is not None:
+            b2_res = train_factored_hop_probes(
+                payload["block2_activations"],
+                payload["intermediate_states"],
+                test_size=test_size,
+                seed=seed,
+                c_grid=c_grid,
+            )
+            b2_res["core_mid_layer_idx"] = payload.get("core_mid_layer_idx")
+            probe_res["block2"] = b2_res
+
+        atomic_write_json(res_path, probe_res)
+        suite_results[tag] = probe_res
+
+        if verbose:
+            _print_probe_table(tag, probe_res, label=f"Block 3 (layer {probe_res['core_exit_layer_idx']})")
+            if "block2" in probe_res:
+                b2_idx = probe_res["block2"].get("core_mid_layer_idx")
+                _print_probe_table(tag, probe_res["block2"], label=f"Block 2 (layer {b2_idx})")
+
+    summary_path = probe_root / "probe_summary.json"
+    atomic_write_json(
+        summary_path,
+        {
+            "probe_root": str(probe_root),
+            "depth": int(depth_val) if depth_val is not None else -1,
+            "num_samples": int(num_samples_val) if num_samples_val is not None else 0,
+            "seed": int(seed),
+            "results": suite_results,
+        },
+    )
+    return {
+        "probe_root": probe_root,
+        "summary_path": summary_path,
+        "results": suite_results,
+    }
+
+
 def run_probe_suite(
     model: Any,
     tokenizer: Any,
@@ -568,16 +708,18 @@ def run_probe_suite(
     seed: int = 5000,
     batch_size: int = 8,
     reasoning_effort: str = "low",
+    extract_only: bool = False,
     resume: bool = True,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Extract loop residuals and train factored hop probes for each spec."""
+    """Extract loop residuals on GPU and optionally train factored hop probes."""
     probe_root = Path(runs_root) / probe_subdir
     probe_root.mkdir(parents=True, exist_ok=True)
     rows = generate_probe_dataset(depth=depth, num_samples=num_samples, seed=seed)
 
     active_model = model
     suite_results: dict[str, Any] = {}
+    extracted_tags: list[str] = []
 
     for idx, spec in enumerate(run_specs):
         tag = str(spec["tag"])
@@ -590,10 +732,10 @@ def run_probe_suite(
         if resume and npz_path.exists() and meta_path.exists():
             if verbose:
                 print(
-                    f"[probes {idx + 1}/{len(run_specs)}] {tag}: loading cached activations from {npz_path}",
+                    f"[probes {idx + 1}/{len(run_specs)}] {tag}: cached activations found at {npz_path}",
                     flush=True,
                 )
-            payload = load_probe_activations(probe_root, tag)
+            payload = None if extract_only else load_probe_activations(probe_root, tag)
         else:
             if verbose:
                 print(
@@ -616,6 +758,11 @@ def run_probe_suite(
             )
             save_probe_activations(probe_root, tag, payload)
 
+        extracted_tags.append(tag)
+        if extract_only:
+            continue
+
+        assert payload is not None
         probe_res = train_factored_hop_probes(
             payload["activations"],
             payload["intermediate_states"],
@@ -624,6 +771,14 @@ def run_probe_suite(
         probe_res["tag"] = tag
         probe_res["adapter_path"] = str(adapter_path) if adapter_path is not None else None
         probe_res["core_exit_layer_idx"] = int(payload.get("core_exit_layer_idx", -1))
+        if payload.get("block2_activations") is not None:
+            b2_res = train_factored_hop_probes(
+                payload["block2_activations"],
+                payload["intermediate_states"],
+                seed=42,
+            )
+            b2_res["core_mid_layer_idx"] = payload.get("core_mid_layer_idx")
+            probe_res["block2"] = b2_res
         atomic_write_json(res_path, probe_res)
         suite_results[tag] = probe_res
 
@@ -633,6 +788,15 @@ def run_probe_suite(
                 f"[probes] {tag}: final-loop digit_acc={final_d} (chance={probe_res['chance_digit']:.3f})",
                 flush=True,
             )
+
+    if extract_only:
+        return {
+            "model": active_model,
+            "probe_root": probe_root,
+            "summary_path": None,
+            "extracted_tags": extracted_tags,
+            "results": {},
+        }
 
     summary_path = probe_root / "probe_summary.json"
     atomic_write_json(
@@ -649,5 +813,6 @@ def run_probe_suite(
         "model": active_model,
         "probe_root": probe_root,
         "summary_path": summary_path,
+        "extracted_tags": extracted_tags,
         "results": suite_results,
     }
