@@ -374,14 +374,30 @@ def plot_probe_heatmaps(
     r2_key = next((k for k in results if "R2" in k), None)
     if r0_key and r2_key:
         r0_res, r2_res = results[r0_key], results[r2_key]
+        include_base = False
+        if base_key:
+            # Guard against stale base_L3 captures where an adapter remained active.
+            b_dig = np.asarray(results[base_key]["digit_acc"], dtype=np.float64)
+            r2_dig = np.asarray(r2_res["digit_acc"], dtype=np.float64)
+            b_let = np.asarray(results[base_key]["letter_acc"], dtype=np.float64)
+            r2_let = np.asarray(r2_res["letter_acc"], dtype=np.float64)
+            if not (
+                b_dig.shape == r2_dig.shape
+                and np.allclose(b_dig, r2_dig)
+                and b_let.shape == r2_let.shape
+                and np.allclose(b_let, r2_let)
+            ):
+                include_base = True
         row_specs = [
             ("digit_acc", f"Digit Probe (chance={100.0 * float(r2_res['chance_digit']):.1f}%)"),
             ("letter_acc", f"Letter Probe (chance={100.0 * float(r2_res['chance_letter']):.1f}%)"),
         ]
+        r0_title = _style_for_run(r0_key)["label"]
+        r2_title = _style_for_run(r2_key)["label"]
         col_titles = (
-            [base_key, r0_key, r2_key, "Delta (R2 - R0) pp"]
-            if base_key
-            else [r0_key, r2_key, "Delta (R2 - R0) pp"]
+            [_style_for_run(base_key)["label"], r0_title, r2_title, "Delta (R2 - R0) pp"]
+            if include_base and base_key is not None
+            else [r0_title, r2_title, "Delta (R2 - R0) pp"]
         )
         hop_labels = list(r2_res["hop_labels"])
         loop_labels = list(r2_res["loop_labels"])
@@ -392,7 +408,7 @@ def plot_probe_heatmaps(
             m0 = np.asarray(r0_res[metric_key], dtype=np.float64) * 100.0
             m2 = np.asarray(r2_res[metric_key], dtype=np.float64) * 100.0
             matrices: list[tuple[np.ndarray, str, float, float, bool]] = []
-            if base_key:
+            if include_base and base_key is not None:
                 mb = np.asarray(results[base_key][metric_key], dtype=np.float64) * 100.0
                 matrices.append((mb, "viridis", 0.0, 100.0, False))
             matrices.extend(

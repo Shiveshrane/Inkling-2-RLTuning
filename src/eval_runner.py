@@ -1037,6 +1037,10 @@ def load_or_swap_lora_adapter(
         if callable(disable_layers):
             disable_layers()
             return model
+        disable_adapters = getattr(model, "disable_adapters", None)
+        if callable(disable_adapters):
+            disable_adapters()
+            return model
         disable_fn = getattr(model, "disable_adapter", None)
         if callable(disable_fn):
             ctx = disable_fn()
@@ -1065,6 +1069,9 @@ def load_or_swap_lora_adapter(
         enable_layers = getattr(model, "enable_adapter_layers", None)
         if callable(enable_layers):
             enable_layers()
+        enable_adapters = getattr(model, "enable_adapters", None)
+        if callable(enable_adapters):
+            enable_adapters()
         return model
 
     from peft import PeftModel  # type: ignore[import-not-found]

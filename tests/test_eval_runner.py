@@ -1149,3 +1149,41 @@ def test_discover_swap_heldout_suite_and_extrapolation(tmp_path: Path) -> None:
     assert sorted({m["num_loops"] for m in extrap["metrics"]}) == [1, 3, 5, 7]
     assert extrap["paths"]["metrics_path"].exists()
 
+
+def test_load_or_swap_lora_adapter_supports_transformers_peft_mixin() -> None:
+    from src.eval_runner import load_or_swap_lora_adapter
+
+    class _MixinModel:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+            self.peft_config: dict[str, Any] = {}
+            self.active_adapter: str | None = None
+
+        def load_adapter(self, path: str, adapter_name: str, is_trainable: bool = False) -> None:
+            self.peft_config[adapter_name] = path
+            self.events.append(f"load:{adapter_name}")
+
+        def set_adapter(self, adapter_name: str) -> None:
+            self.active_adapter = adapter_name
+            self.events.append(f"set:{adapter_name}")
+
+        def disable_adapters(self) -> None:
+            self.events.append("disable_adapters")
+
+        def enable_adapters(self) -> None:
+            self.events.append("enable_adapters")
+
+    m = _MixinModel()
+    load_or_swap_lora_adapter(m, "/tmp/fake_adapter", adapter_name="r2")
+    load_or_swap_lora_adapter(m, None)
+    load_or_swap_lora_adapter(m, "/tmp/fake_adapter2", adapter_name="r0")
+    assert m.events == [
+        "load:r2",
+        "set:r2",
+        "enable_adapters",
+        "disable_adapters",
+        "load:r0",
+        "set:r0",
+        "enable_adapters",
+    ]
+
