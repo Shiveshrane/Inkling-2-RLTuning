@@ -2,6 +2,9 @@ runs/
 paper/
 figures/
 iclr2027/
+AGENTS.md
+PLAN.MD
+PLAN.md
 .DS_Store
 __pycache__/
 .pytest_cache/

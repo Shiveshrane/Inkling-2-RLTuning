@@ -63,8 +63,6 @@ Across 90 GRPO steps (`lr=4e-5`, `beta=0.01`, `G=4`, temperature `0.8`, attentio
 ## Repository Structure
 
 ```text
-├── PLAN.md                        # Research plan, compute budget & phase gates
-├── AGENTS.md                      # Engineering invariants & data/reward contracts
 ├── requirements.txt               # CPU-safe core deps + Colab GPU stack notes
 ├── data/                          # Frozen JSONL splits (generated via src.tasks)
 ├── src/
