@@ -130,7 +130,54 @@ def test_generate_all_figures_full_and_partial(tmp_path: Path) -> None:
         },
     )
 
+    # 5. Decode-position probe summary (R0 & R2)
+    decode_root = eval_root / "decode_probes"
+    atomic_write_json(
+        decode_root / "decode_probe_summary.json",
+        {
+            "results": {
+                "R0_nhop_L3_unconstrained": {
+                    "num_loops": 3,
+                    "depth": 6,
+                    "pooled_digit": {
+                        "current_s_k": [0.9, 0.9, 0.9],
+                        "next_1hop": [0.2, 0.5, 0.7],
+                        "lookahead_2hop": [0.12, 0.11, 0.13],
+                        "final_s_d": [0.10, 0.11, 0.12],
+                    },
+                    "pooled_letter": {
+                        "current_s_k": [0.85, 0.85, 0.85],
+                        "next_1hop": [0.15, 0.45, 0.65],
+                        "lookahead_2hop": [0.04, 0.05, 0.04],
+                        "final_s_d": [0.04, 0.03, 0.04],
+                    },
+                    "chance_digit": 1.0 / 9.0,
+                    "chance_letter": 1.0 / 26.0,
+                },
+                "R2_nhop_L3_squeezed": {
+                    "num_loops": 3,
+                    "depth": 6,
+                    "pooled_digit": {
+                        "current_s_k": [0.92, 0.92, 0.92],
+                        "next_1hop": [0.25, 0.65, 0.90],
+                        "lookahead_2hop": [0.11, 0.13, 0.12],
+                        "final_s_d": [0.11, 0.10, 0.11],
+                    },
+                    "pooled_letter": {
+                        "current_s_k": [0.88, 0.88, 0.88],
+                        "next_1hop": [0.20, 0.60, 0.88],
+                        "lookahead_2hop": [0.04, 0.04, 0.05],
+                        "final_s_d": [0.03, 0.04, 0.04],
+                    },
+                    "chance_digit": 1.0 / 9.0,
+                    "chance_letter": 1.0 / 26.0,
+                },
+            }
+        },
+    )
+
     artifacts = generate_all_figures(runs_root=runs_root)
+    assert "decode_probes" in artifacts
     for key, path in artifacts.items():
         assert path is not None, f"Expected artifact {key} to be generated"
         assert path.exists() and path.stat().st_size > 100, f"Artifact {key} missing or empty"
@@ -165,7 +212,19 @@ def test_phase6_notebooks_structure() -> None:
 
     nb05 = json.loads((REPO_ROOT / "notebooks" / "05_plots_and_analysis.ipynb").read_text(encoding="utf-8"))
     code05 = "\n".join("".join(c["source"]) for c in nb05["cells"] if c["cell_type"] == "code")
-    for token in ("fit_saved_probe_activations", "generate_all_figures", "resolve_runs_root", "Image("):
+    for token in ("fit_saved_probe_activations", "fit_saved_decode_probes", "generate_all_figures", "resolve_runs_root", "Image("):
         assert token in code05, f"Missing {token!r} in notebooks/05_plots_and_analysis.ipynb"
     assert "pip install" not in code05
     assert "unsloth" not in code05.lower()
+
+    nb06 = json.loads((REPO_ROOT / "notebooks" / "06_decode_probes.ipynb").read_text(encoding="utf-8"))
+    code06 = "\n".join("".join(c["source"]) for c in nb06["cells"] if c["cell_type"] == "code")
+    for token in (
+        "run_decode_probe_suite",
+        "extract_only=True",
+        "DECODE_SEED = 6000",
+        "AUTO_SHUTDOWN = True",
+        "runtime.unassign()",
+        "crash.log",
+    ):
+        assert token in code06, f"Missing {token!r} in notebooks/06_decode_probes.ipynb"

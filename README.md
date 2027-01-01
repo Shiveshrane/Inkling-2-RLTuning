@@ -72,7 +72,8 @@ Every correct answer strictly outscores every wrong answer regardless of length.
     ├── 02_baseline_eval.ipynb     # A100: zero-shot calibration across L in [1, 3, 5]
     ├── 03_train_grpo.ipynb        # A100: parameterized GRPO launcher (R0, R1, R2, ...)
     ├── 04_eval_and_probes.ipynb   # A100: held-out eval, extrapolation & probe extraction
-    └── 05_plots_and_analysis.ipynb# Free CPU: Ridge probe fitting & 300-DPI paper plots
+    ├── 05_plots_and_analysis.ipynb# Free CPU: Ridge probe fitting & 300-DPI paper plots
+    └── 06_decode_probes.ipynb     # A100: decode-position loop probes (1-hop vs 2-hop lookahead)
 ```
 
 ---

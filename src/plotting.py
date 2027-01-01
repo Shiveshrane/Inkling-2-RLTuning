@@ -528,6 +528,100 @@ def plot_probe_heatmaps(
     return out
 
 
+def plot_decode_probes(
+    decode_probe_root: str | Path,
+    output_path: str | Path,
+) -> Path | None:
+    """Plot Loop 1..L decode-position probe accuracy for Curr, +1 Hop, +2 Lookahead, Final."""
+    root = Path(decode_probe_root)
+    summary = _load_json_if_exists(root / "decode_probe_summary.json")
+    results: dict[str, dict[str, Any]] = {}
+    if summary and isinstance(summary.get("results"), dict):
+        results = dict(summary["results"])
+    elif root.exists():
+        for path in sorted(root.glob("*_decode_probe_results.json")):
+            data = _load_json_if_exists(path)
+            if data and "tag" in data:
+                results[str(data["tag"])] = data
+
+    if not results:
+        return None
+
+    ordered = [
+        k
+        for k in ("base_L3", "R0_nhop_L3_unconstrained", "R2_nhop_L3_squeezed")
+        if k in results
+    ] + [
+        k
+        for k in sorted(results.keys())
+        if k not in ("base_L3", "R0_nhop_L3_unconstrained", "R2_nhop_L3_squeezed")
+    ]
+
+    target_specs = [
+        ("current_s_k", "Current ($s_k$)", "#495057", "--", "s"),
+        ("next_1hop", "Next +1 Hop ($s_{k+1}$)", "#1971c2", "-", "o"),
+        ("lookahead_2hop", "Lookahead +2 ($s_{k+2}$)", "#e03131", "-", "^"),
+        ("final_s_d", "Final Target ($s_6$)", "#f08c00", ":", "D"),
+    ]
+
+    ncols = len(ordered)
+    fig, axes = plt.subplots(2, ncols, figsize=(4.2 * ncols, 6.2), squeeze=False, constrained_layout=True)
+
+    for r_idx, (metric_key, ylabel, chance_key) in enumerate(
+        (
+            ("pooled_digit", "Digit Probe Accuracy (%)", "chance_digit"),
+            ("pooled_letter", "Letter Probe Accuracy (%)", "chance_letter"),
+        )
+    ):
+        for c_idx, tag in enumerate(ordered):
+            ax = axes[r_idx, c_idx]
+            res = results[tag]
+            loops = list(range(1, int(res["num_loops"]) + 1))
+            chance_pct = 100.0 * float(res[chance_key])
+            ax.axhline(
+                chance_pct,
+                color="#adb5bd",
+                linestyle=":",
+                linewidth=1.2,
+                label=f"Chance ({chance_pct:.1f}%)",
+            )
+            for key, label, color, ls, marker in target_specs:
+                vals = [100.0 * float(v) for v in res[metric_key][key]]
+                ax.plot(
+                    loops,
+                    vals,
+                    label=label,
+                    color=color,
+                    linestyle=ls,
+                    marker=marker,
+                    linewidth=2.0,
+                    markersize=6,
+                )
+            ax.set_xticks(loops)
+            ax.set_xticklabels([f"Loop {l}" for l in loops], fontsize=8.5)
+            ax.set_ylim(-2, 106)
+            ax.grid(True, alpha=0.25)
+            if r_idx == 0:
+                ax.set_title(_style_for_run(tag)["label"], fontsize=10, fontweight="bold")
+            if c_idx == 0:
+                ax.set_ylabel(ylabel, fontsize=9)
+            if r_idx == 1:
+                ax.set_xlabel("Recurrent Loop Pass (Layer 17 Core Exit)", fontsize=8.5)
+            if r_idx == 0 and c_idx == ncols - 1:
+                ax.legend(frameon=True, fontsize=7.5, loc="best")
+
+    fig.suptitle(
+        "Decode-Position Linear Probes: 1-Hop Lookup vs. 2-Hop Latent Lookahead",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
 def export_compression_transcripts(
     runs_root: str | Path,
     output_md_path: str | Path,
@@ -603,10 +697,11 @@ def generate_all_figures(
     root = Path(runs_root)
     eval_root = root / "final_eval"
     probe_root = eval_root / "probes"
+    decode_probe_root = eval_root / "decode_probes"
     out_dir = Path(figures_dir) if figures_dir is not None else root / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    return {
+    artifacts: dict[str, Path | None] = {
         "training_curves": plot_training_curves(root, out_dir / "fig1_training_curves.png"),
         "depth_vs_accuracy": plot_depth_vs_accuracy(eval_root, out_dir / "fig2_depth_vs_accuracy.png"),
         "systems_pareto": plot_systems_pareto(eval_root, out_dir / "fig3_systems_pareto.png"),
@@ -616,3 +711,7 @@ def generate_all_figures(
             root, out_dir / "compression_transcripts.md"
         ),
     }
+    decode_fig = plot_decode_probes(decode_probe_root, out_dir / "fig6_decode_probes.png")
+    if decode_fig is not None:
+        artifacts["decode_probes"] = decode_fig
+    return artifacts

@@ -12,6 +12,7 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 import random
+import re
 import time
 from typing import Any
 
@@ -35,6 +36,7 @@ from src.model_loader import (
     get_text_tokenizer,
     set_num_loops,
 )
+from src.rewards import extract_boxed
 from src.tasks import generate_nhop_sample
 
 DIGIT_CLASSES: tuple[str, ...] = tuple("123456789")
@@ -843,4 +845,918 @@ def run_probe_suite(
         "summary_path": summary_path,
         "extracted_tags": extracted_tags,
         "results": suite_results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Decode-position probing (probing hidden states right before each emitted hop)
+# ---------------------------------------------------------------------------
+
+def _search_hop_char_starts(
+    text: str,
+    states: Sequence[str],
+    *,
+    start_cursor: int = 0,
+) -> list[int] | None:
+    """Find sequential word-bounded character start offsets for ``states`` in ``text``."""
+    cursor = start_cursor
+    starts: list[int] = []
+    for node in states:
+        pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(str(node).strip())}(?![A-Za-z0-9])")
+        match = pat.search(text, cursor)
+        if match is None:
+            return None
+        starts.append(match.start())
+        cursor = match.end()
+    return starts
+
+
+def locate_hop_pre_emission_positions(
+    completion_ids: Sequence[int],
+    intermediate_states: Sequence[str],
+    text_tok: Any,
+    prompt_len: int,
+) -> list[int] | None:
+    """Return absolute token indices right BEFORE each hop ``s_1..s_d`` is revealed.
+
+    Given ``intermediate_states = [s_0, s_1, ..., s_d]`` and generated ``completion_ids``,
+    returns ``positions`` of length ``d`` where ``positions[k]`` is the exact token index
+    in ``prompt_ids + completion_ids`` immediately preceding the first token that reveals
+    any character of ``s_{k+1}`` (strictly zero leakage of ``s_{k+1}``).
+    Returns ``None`` if ``s_1..s_d`` do not appear sequentially in the completion.
+    """
+    comp = [int(t) for t in completion_ids]
+    if not comp or len(intermediate_states) < 2 or prompt_len < 1:
+        return None
+
+    prefixes: list[str] = [
+        str(text_tok.decode(comp[: j + 1], skip_special_tokens=False))
+        for j in range(len(comp))
+    ]
+    full_text = prefixes[-1]
+    if not full_text:
+        return None
+
+    s0 = str(intermediate_states[0]).strip()
+    targets = [str(s).strip() for s in intermediate_states[1:]]
+
+    # Prefer matching s_1..s_d after the first occurrence of start node s_0 when feasible.
+    char_starts: list[int] | None = None
+    m0 = re.search(rf"(?<![A-Za-z0-9]){re.escape(s0)}(?![A-Za-z0-9])", full_text)
+    if m0 is not None:
+        char_starts = _search_hop_char_starts(full_text, targets, start_cursor=m0.end())
+    if char_starts is None:
+        char_starts = _search_hop_char_starts(full_text, targets, start_cursor=0)
+    if char_starts is None:
+        return None
+
+    positions: list[int] = []
+    for c_start in char_starts:
+        tok_idx: int | None = None
+        for j, pref in enumerate(prefixes):
+            if len(pref) > c_start:
+                tok_idx = j
+                break
+        if tok_idx is None:
+            return None
+        if tok_idx > 0 and len(prefixes[tok_idx - 1]) > c_start:
+            return None
+        abs_pos = int(prompt_len + tok_idx - 1)
+        if abs_pos < 0:
+            return None
+        positions.append(abs_pos)
+    return positions
+
+
+def _strip_completion_after_eos_or_pad(
+    token_ids: Sequence[int],
+    eos_ids: Sequence[int],
+    pad_id: int | None,
+) -> list[int]:
+    """Trim generated completion IDs cleanly at first EOS (inclusive) or trailing pad."""
+    eos_set = {int(x) for x in eos_ids}
+    out: list[int] = []
+    for raw in token_ids:
+        tid = int(raw)
+        if pad_id is not None and tid == int(pad_id) and tid not in eos_set:
+            break
+        out.append(tid)
+        if tid in eos_set:
+            break
+    return out
+
+
+def generate_decode_probe_traces(
+    model: Any,
+    tokenizer: Any,
+    rows: Sequence[dict[str, Any]],
+    *,
+    num_loops: int = 3,
+    batch_size: int = 8,
+    max_new_tokens: int = 192,
+    reasoning_effort: str = "low",
+    use_chat_template: bool = True,
+    require_correct: bool = True,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Generate greedy CoTs and align exact pre-emission token indices for every hop."""
+    if not rows:
+        raise ValueError("generate_decode_probe_traces received empty rows.")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+
+    torch_mod = _get_torch()
+    use_torch = _is_torch_module(model, torch_mod)
+    device = _get_model_device(model) if use_torch else None
+    text_tok = get_text_tokenizer(tokenizer)
+    eos_ids = _resolve_eos_token_ids(tokenizer, text_tok, model)
+    pad_id = _ensure_pad_token_id(text_tok, eos_ids)
+
+    prompts = [
+        _format_prompt(
+            row,
+            tokenizer,
+            text_tok,
+            use_chat_template,
+            reasoning_effort=reasoning_effort,
+        )
+        for row in rows
+    ]
+
+    initial_loops = get_num_loops(model)
+    was_training = bool(getattr(model, "training", False))
+    orig_padding_side = getattr(text_tok, "padding_side", None)
+    if hasattr(text_tok, "padding_side"):
+        try:
+            text_tok.padding_side = "left"
+        except (AttributeError, TypeError):
+            pass
+    eval_fn = getattr(model, "eval", None)
+    if callable(eval_fn):
+        eval_fn()
+
+    traces: list[dict[str, Any]] = []
+    num_correct = 0
+    num_aligned = 0
+    total_tokens = 0
+    t0 = time.perf_counter()
+    ctx = torch_mod.inference_mode() if torch_mod is not None else nullcontext()
+
+    try:
+        set_num_loops(model, int(num_loops))
+        with ctx:
+            n_batches = (len(rows) + batch_size - 1) // batch_size
+            for b_idx, start in enumerate(range(0, len(rows), batch_size)):
+                batch_rows = rows[start : start + batch_size]
+                batch_prompts = prompts[start : start + batch_size]
+
+                tok_kwargs: dict[str, Any] = {"padding": True}
+                if use_torch:
+                    tok_kwargs["return_tensors"] = "pt"
+                encoded = text_tok(batch_prompts, **tok_kwargs)
+                input_ids = encoded["input_ids"]
+                attention_mask = encoded.get("attention_mask")
+                padded_prompt_len = (
+                    int(input_ids.shape[1]) if hasattr(input_ids, "shape") else len(input_ids[0])
+                )
+
+                if use_torch and device is not None:
+                    input_ids = input_ids.to(device)
+                    if attention_mask is not None:
+                        attention_mask = attention_mask.to(device)
+
+                gen_kwargs: dict[str, Any] = {
+                    "input_ids": input_ids,
+                    "max_new_tokens": int(max_new_tokens),
+                    "do_sample": False,
+                    "pad_token_id": pad_id,
+                }
+                if attention_mask is not None:
+                    gen_kwargs["attention_mask"] = attention_mask
+                if eos_ids:
+                    gen_kwargs["eos_token_id"] = eos_ids if len(eos_ids) > 1 else eos_ids[0]
+
+                generated = model.generate(**gen_kwargs)
+
+                for i, row in enumerate(batch_rows):
+                    if hasattr(input_ids, "tolist"):
+                        p_row = input_ids[i].tolist()
+                        m_row = attention_mask[i].tolist() if attention_mask is not None else [1] * len(p_row)
+                    else:
+                        p_row = list(input_ids[i])
+                        m_row = list(attention_mask[i]) if attention_mask is not None else [1] * len(p_row)
+                    prompt_ids = [int(tid) for tid, m in zip(p_row, m_row) if int(m) != 0]
+
+                    full_row = generated[i].tolist() if hasattr(generated, "tolist") else list(generated[i])
+                    raw_comp = full_row[padded_prompt_len:]
+                    comp_ids = _strip_completion_after_eos_or_pad(raw_comp, eos_ids, pad_id)
+                    total_tokens += len(comp_ids)
+
+                    comp_text = str(text_tok.decode(comp_ids, skip_special_tokens=True))
+                    pred = extract_boxed(comp_text)
+                    gt = str(row["ground_truth"]).strip()
+                    is_correct = pred is not None and pred.strip() == gt
+                    if is_correct:
+                        num_correct += 1
+
+                    if require_correct and not is_correct:
+                        continue
+
+                    hop_positions = locate_hop_pre_emission_positions(
+                        comp_ids,
+                        row["intermediate_states"],
+                        text_tok,
+                        prompt_len=len(prompt_ids),
+                    )
+                    if hop_positions is None:
+                        continue
+
+                    num_aligned += 1
+                    traces.append(
+                        {
+                            "id": str(row.get("id", f"idx_{start + i}")),
+                            "depth": int(row["depth"]),
+                            "ground_truth": gt,
+                            "extracted_pred": pred,
+                            "correct": bool(is_correct),
+                            "intermediate_states": list(row["intermediate_states"]),
+                            "prompt_len": len(prompt_ids),
+                            "completion_len": len(comp_ids),
+                            "full_input_ids": prompt_ids + comp_ids,
+                            "hop_positions": hop_positions,
+                            "completion_text": comp_text,
+                        }
+                    )
+
+                if verbose:
+                    seen = start + len(batch_rows)
+                    elapsed_m = (time.perf_counter() - t0) / 60.0
+                    print(
+                        f"[decode_gen {b_idx + 1}/{n_batches}] seen={seen}/{len(rows)} "
+                        f"correct={num_correct}/{seen} aligned={num_aligned}/{seen} "
+                        f"mean_tok={total_tokens / seen:.1f} ({elapsed_m:.1f}m elapsed)",
+                        flush=True,
+                    )
+                _clear_cuda_cache(torch_mod)
+    finally:
+        set_num_loops(model, initial_loops)
+        if hasattr(text_tok, "padding_side"):
+            try:
+                text_tok.padding_side = orig_padding_side
+            except (AttributeError, TypeError):
+                pass
+        train_fn = getattr(model, "train", None)
+        if was_training and callable(train_fn):
+            train_fn()
+        _clear_cuda_cache(torch_mod)
+
+    return {
+        "num_prompts": len(rows),
+        "num_correct": int(num_correct),
+        "num_aligned": int(num_aligned),
+        "mean_tokens": float(total_tokens / len(rows)),
+        "depth": int(rows[0]["depth"]),
+        "num_loops": int(num_loops),
+        "traces": traces,
+    }
+
+
+def _gather_positions_float32_numpy(
+    output: Any,
+    batch_positions: Sequence[Sequence[int]],
+) -> np.ndarray:
+    """Gather per-example token positions from hook output -> (batch, num_pos, hidden_dim)."""
+    hidden = output[0] if isinstance(output, (tuple, list)) and output else output
+    if hasattr(hidden, "detach"):
+        hidden = hidden.detach()
+    if hasattr(hidden, "float"):
+        hidden = hidden.float()
+    if hasattr(hidden, "cpu"):
+        hidden = hidden.cpu()
+    arr = np.asarray(hidden.numpy() if hasattr(hidden, "numpy") else hidden, dtype=np.float32)
+    if arr.ndim != 3:
+        raise RuntimeError(f"Expected 3D hidden state (B, T, H), got {arr.shape}.")
+    gathered = [arr[b, list(pos_list), :] for b, pos_list in enumerate(batch_positions)]
+    return np.stack(gathered, axis=0).astype(np.float32, copy=False)
+
+
+def extract_decode_position_residuals(
+    model: Any,
+    tokenizer: Any,
+    traces: Sequence[Mapping[str, Any]],
+    *,
+    num_loops: int = 3,
+    batch_size: int = 8,
+) -> dict[str, Any]:
+    """Extract teacher-forced loop residuals at every hop pre-emission token position.
+
+    Uses right-padding with ``use_cache=False`` so absolute hop positions remain exact
+    without shifting. Returns activations of shape ``(N, L, D, H)``.
+    """
+    if not traces:
+        raise ValueError("extract_decode_position_residuals received empty traces.")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+
+    target_module, layer_idx = find_loop_core_exit_module(model)
+    register_hook = getattr(target_module, "register_forward_hook", None)
+    if not callable(register_hook):
+        raise RuntimeError(
+            f"Loop core exit module {type(target_module).__name__} (layer {layer_idx}) "
+            "does not support register_forward_hook()."
+        )
+
+    torch_mod = _get_torch()
+    use_torch = _is_torch_module(model, torch_mod)
+    device = _get_model_device(model) if use_torch else None
+    text_tok = get_text_tokenizer(tokenizer)
+    eos_ids = _resolve_eos_token_ids(tokenizer, text_tok, model)
+    pad_id = _ensure_pad_token_id(text_tok, eos_ids)
+
+    initial_loops = get_num_loops(model)
+    was_training = bool(getattr(model, "training", False))
+    model_cfg = getattr(model, "config", None)
+    orig_use_cache = getattr(model_cfg, "use_cache", None) if model_cfg is not None else None
+    if model_cfg is not None and orig_use_cache is not None:
+        try:
+            model_cfg.use_cache = False
+        except (AttributeError, TypeError):
+            pass
+    eval_fn = getattr(model, "eval", None)
+    if callable(eval_fn):
+        eval_fn()
+
+    batch_passes: list[np.ndarray] = []
+    block2_passes: list[np.ndarray] = []
+    active_positions: list[list[int]] = []
+
+    def _hook(_module: Any, _inputs: Any, output: Any) -> None:
+        batch_passes.append(_gather_positions_float32_numpy(output, active_positions))
+
+    def _hook_b2(_module: Any, _inputs: Any, output: Any) -> None:
+        block2_passes.append(_gather_positions_float32_numpy(output, active_positions))
+
+    collected_batches: list[np.ndarray] = []
+    collected_b2_batches: list[np.ndarray] = []
+    b2_valid = True
+    b2_layer_idx: int | None = None
+    b2_handle: Any | None = None
+
+    mid_info = find_loop_core_mid_module(model)
+    if mid_info is not None:
+        b2_mod, b2_idx = mid_info
+        b2_reg = getattr(b2_mod, "register_forward_hook", None)
+        if callable(b2_reg):
+            b2_layer_idx = b2_idx
+            b2_handle = b2_reg(_hook_b2)
+        else:
+            b2_valid = False
+    else:
+        b2_valid = False
+
+    handle = register_hook(_hook)
+    ctx = torch_mod.inference_mode() if torch_mod is not None else nullcontext()
+
+    try:
+        set_num_loops(model, int(num_loops))
+        with ctx:
+            for start in range(0, len(traces), batch_size):
+                batch = traces[start : start + batch_size]
+                seqs = [list(t["full_input_ids"]) for t in batch]
+                active_positions = [list(t["hop_positions"]) for t in batch]
+                max_len = max(len(s) for s in seqs)
+
+                # Right-pad so every real token index 0..len(s)-1 stays unshifted.
+                padded_ids = [s + [int(pad_id)] * (max_len - len(s)) for s in seqs]
+                padded_mask = [[1] * len(s) + [0] * (max_len - len(s)) for s in seqs]
+
+                if use_torch and torch_mod is not None:
+                    input_ids: Any = torch_mod.tensor(padded_ids, dtype=torch_mod.long)
+                    attention_mask: Any = torch_mod.tensor(padded_mask, dtype=torch_mod.long)
+                    if device is not None:
+                        input_ids = input_ids.to(device)
+                        attention_mask = attention_mask.to(device)
+                else:
+                    input_ids = padded_ids
+                    attention_mask = padded_mask
+
+                batch_passes.clear()
+                block2_passes.clear()
+                model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+
+                if len(batch_passes) != int(num_loops):
+                    raise RuntimeError(
+                        f"Decode probe exit hook (layer {layer_idx}) fired {len(batch_passes)} "
+                        f"times for batch starting at {start}, expected num_loops={num_loops}."
+                    )
+                # (L, B, D, H) -> (B, L, D, H)
+                collected_batches.append(np.stack(batch_passes, axis=1))
+                if b2_valid and len(block2_passes) == int(num_loops):
+                    collected_b2_batches.append(np.stack(block2_passes, axis=1))
+                else:
+                    b2_valid = False
+    finally:
+        handle.remove()
+        if b2_handle is not None:
+            b2_handle.remove()
+        set_num_loops(model, initial_loops)
+        if model_cfg is not None and orig_use_cache is not None:
+            try:
+                model_cfg.use_cache = orig_use_cache
+            except (AttributeError, TypeError):
+                pass
+        train_fn = getattr(model, "train", None)
+        if was_training and callable(train_fn):
+            train_fn()
+        _clear_cuda_cache(torch_mod)
+
+    activations = np.concatenate(collected_batches, axis=0).astype(np.float32, copy=False)
+    depth = int(traces[0]["depth"])
+    result: dict[str, Any] = {
+        "activations": activations,
+        "num_loops": int(num_loops),
+        "depth": depth,
+        "ids": [str(t["id"]) for t in traces],
+        "intermediate_states": [list(t["intermediate_states"]) for t in traces],
+        "hop_positions": [list(t["hop_positions"]) for t in traces],
+        "core_exit_layer_idx": int(layer_idx),
+    }
+    if b2_valid and collected_b2_batches:
+        result["block2_activations"] = np.concatenate(collected_b2_batches, axis=0).astype(
+            np.float32, copy=False
+        )
+        result["core_mid_layer_idx"] = int(b2_layer_idx) if b2_layer_idx is not None else -1
+    return result
+
+
+def save_decode_probe_activations(
+    output_dir: str | Path,
+    tag: str,
+    payload: Mapping[str, Any],
+) -> tuple[Path, Path]:
+    """Persist 4D (N, L, D, H) decode-position residuals as float16 compressed .npz + JSON."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    npz_path = out_dir / f"{tag}_decode_activations.npz"
+    meta_path = out_dir / f"{tag}_decode_meta.json"
+
+    arr = np.asarray(payload["activations"], dtype=np.float16)
+    arrays: dict[str, np.ndarray] = {"activations": arr}
+    if payload.get("block2_activations") is not None:
+        arrays["block2_activations"] = np.asarray(payload["block2_activations"], dtype=np.float16)
+    np.savez_compressed(npz_path, **arrays)
+
+    meta = {
+        "tag": tag,
+        "num_loops": int(payload["num_loops"]),
+        "depth": int(payload["depth"]),
+        "ids": list(payload["ids"]),
+        "intermediate_states": [list(s) for s in payload["intermediate_states"]],
+        "hop_positions": [list(p) for p in payload.get("hop_positions", [])],
+        "core_exit_layer_idx": int(payload.get("core_exit_layer_idx", -1)),
+        "core_mid_layer_idx": payload.get("core_mid_layer_idx"),
+        "has_block2_activations": "block2_activations" in arrays,
+        "shape": list(arr.shape),
+        "dtype": "float16",
+    }
+    atomic_write_json(meta_path, meta)
+    return npz_path, meta_path
+
+
+def load_decode_probe_activations(output_dir: str | Path, tag: str) -> dict[str, Any]:
+    """Load saved float16 4D (N, L, D, H) decode-position activations back as float32."""
+    out_dir = Path(output_dir)
+    npz_path = out_dir / f"{tag}_decode_activations.npz"
+    meta_path = out_dir / f"{tag}_decode_meta.json"
+    with np.load(npz_path) as data:
+        activations = np.asarray(data["activations"], dtype=np.float32)
+        block2_activations = (
+            np.asarray(data["block2_activations"], dtype=np.float32)
+            if "block2_activations" in data.files
+            else None
+        )
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    out: dict[str, Any] = {**meta, "activations": activations}
+    if block2_activations is not None:
+        out["block2_activations"] = block2_activations
+    return out
+
+
+def train_decode_position_probes(
+    activations: np.ndarray,
+    intermediate_states: Sequence[Sequence[str]],
+    *,
+    test_size: float = 0.25,
+    seed: int = 42,
+    c_grid: Sequence[float] = (0.01, 0.1, 1.0),
+    solver: str = "ridge",
+) -> dict[str, Any]:
+    """Train prompt-split decode-position probes for current, +1 hop, +2 lookahead, and final.
+
+    ``activations`` has shape ``(N, L, D, H)`` where position ``k`` (``0..D-1``) is the
+    hidden state immediately BEFORE hop ``s_{k+1}`` is emitted.
+    """
+    arr = np.asarray(activations, dtype=np.float32)
+    if arr.ndim != 4:
+        raise ValueError(f"Expected 4D decode activations (N, L, D, H), got {arr.shape}.")
+    n_prompts, num_loops, depth, hidden_dim = arr.shape
+    if len(intermediate_states) != n_prompts:
+        raise ValueError(
+            f"intermediate_states length ({len(intermediate_states)}) != N ({n_prompts})."
+        )
+    if n_prompts < 4:
+        raise ValueError(f"Need at least 4 prompts for decode probes, got {n_prompts}.")
+    if depth < 2:
+        raise ValueError(f"Expected depth >= 2, got {depth}.")
+    if any(len(seq) != depth + 1 for seq in intermediate_states):
+        raise ValueError(f"Every intermediate_states entry must have length depth + 1 = {depth + 1}.")
+
+    letters = np.empty((n_prompts, depth + 1), dtype=np.int64)
+    digits = np.empty((n_prompts, depth + 1), dtype=np.int64)
+    for i, seq in enumerate(intermediate_states):
+        for k, node in enumerate(seq):
+            token = str(node).strip()
+            if len(token) != 2 or token[0] not in LETTER_TO_IDX or token[1] not in DIGIT_TO_IDX:
+                raise ValueError(f"Invalid node ID {token!r} at sample={i}, hop={k}.")
+            letters[i, k] = LETTER_TO_IDX[token[0]]
+            digits[i, k] = DIGIT_TO_IDX[token[1]]
+
+    # Strict prompt-level 75/25 split (zero leakage across hops of the same graph).
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_prompts)
+    n_test = max(1, int(round(n_prompts * float(test_size))))
+    n_train = n_prompts - n_test
+    if n_train < 2:
+        raise ValueError(f"Train split too small (n_train={n_train}).")
+    test_idx = perm[:n_test]
+    train_idx = perm[n_test:]
+
+    # Interior positions where s_k (current), s_{k+1} (+1 next), and s_{k+2} (+2 lookahead) all exist.
+    interior_ks = list(range(1, depth - 1)) if depth >= 3 else [0]
+    # Early positions where final state s_D is at least 3 hops away (or >=2 for small depth).
+    final_ks = list(range(0, max(1, depth - 2)))
+
+    pooled_targets = ("current_s_k", "next_1hop", "lookahead_2hop", "final_s_d")
+    pooled_digit: dict[str, list[float]] = {t: [] for t in pooled_targets}
+    pooled_letter: dict[str, list[float]] = {t: [] for t in pooled_targets}
+
+    per_hop_next_digit: list[list[float]] = []
+    per_hop_next_letter: list[list[float]] = []
+    per_hop_look2_digit: list[list[float]] = []
+    per_hop_look2_letter: list[list[float]] = []
+
+    for l_idx in range(num_loops):
+        # 1) Pooled interior positions (current_s_k, next_1hop, lookahead_2hop)
+        X_tr_int = arr[train_idx, l_idx, :, :][:, interior_ks, :].reshape(-1, hidden_dim)
+        X_te_int = arr[test_idx, l_idx, :, :][:, interior_ks, :].reshape(-1, hidden_dim)
+        Z_tr_int, Z_te_int = _standardize_and_project(X_tr_int, X_te_int)
+
+        offset_specs = [
+            ("current_s_k", [k for k in interior_ks]),
+            ("next_1hop", [k + 1 for k in interior_ks]),
+            ("lookahead_2hop", [k + 2 for k in interior_ks]),
+        ]
+        for name, target_ks in offset_specs:
+            yd_tr = digits[train_idx][:, target_ks].reshape(-1)
+            yd_te = digits[test_idx][:, target_ks].reshape(-1)
+            yl_tr = letters[train_idx][:, target_ks].reshape(-1)
+            yl_te = letters[test_idx][:, target_ks].reshape(-1)
+
+            pd, _ = _fit_predict_factor_probe(Z_tr_int, yd_tr, Z_te_int, c_grid=c_grid, seed=seed, solver=solver)
+            pl, _ = _fit_predict_factor_probe(Z_tr_int, yl_tr, Z_te_int, c_grid=c_grid, seed=seed, solver=solver)
+            pooled_digit[name].append(float(np.mean(pd == yd_te)))
+            pooled_letter[name].append(float(np.mean(pl == yl_te)))
+
+        # 2) Pooled final target s_D from early decode positions (k <= depth - 3)
+        X_tr_fin = arr[train_idx, l_idx, :, :][:, final_ks, :].reshape(-1, hidden_dim)
+        X_te_fin = arr[test_idx, l_idx, :, :][:, final_ks, :].reshape(-1, hidden_dim)
+        Z_tr_fin, Z_te_fin = _standardize_and_project(X_tr_fin, X_te_fin)
+        yd_tr_f = np.repeat(digits[train_idx, depth], len(final_ks))
+        yd_te_f = np.repeat(digits[test_idx, depth], len(final_ks))
+        yl_tr_f = np.repeat(letters[train_idx, depth], len(final_ks))
+        yl_te_f = np.repeat(letters[test_idx, depth], len(final_ks))
+        pd_f, _ = _fit_predict_factor_probe(Z_tr_fin, yd_tr_f, Z_te_fin, c_grid=c_grid, seed=seed, solver=solver)
+        pl_f, _ = _fit_predict_factor_probe(Z_tr_fin, yl_tr_f, Z_te_fin, c_grid=c_grid, seed=seed, solver=solver)
+        pooled_digit["final_s_d"].append(float(np.mean(pd_f == yd_te_f)))
+        pooled_letter["final_s_d"].append(float(np.mean(pl_f == yl_te_f)))
+
+        # 3) Per-hop position breakdown (k = 0..depth-1)
+        row_n_d: list[float] = []
+        row_n_l: list[float] = []
+        row_2_d: list[float] = []
+        row_2_l: list[float] = []
+        for k in range(depth):
+            Z_tr_k, Z_te_k = _standardize_and_project(
+                arr[train_idx, l_idx, k, :],
+                arr[test_idx, l_idx, k, :],
+            )
+            pd1, _ = _fit_predict_factor_probe(
+                Z_tr_k, digits[train_idx, k + 1], Z_te_k, c_grid=c_grid, seed=seed, solver=solver
+            )
+            pl1, _ = _fit_predict_factor_probe(
+                Z_tr_k, letters[train_idx, k + 1], Z_te_k, c_grid=c_grid, seed=seed, solver=solver
+            )
+            row_n_d.append(float(np.mean(pd1 == digits[test_idx, k + 1])))
+            row_n_l.append(float(np.mean(pl1 == letters[test_idx, k + 1])))
+
+            if k + 2 <= depth:
+                pd2, _ = _fit_predict_factor_probe(
+                    Z_tr_k, digits[train_idx, k + 2], Z_te_k, c_grid=c_grid, seed=seed, solver=solver
+                )
+                pl2, _ = _fit_predict_factor_probe(
+                    Z_tr_k, letters[train_idx, k + 2], Z_te_k, c_grid=c_grid, seed=seed, solver=solver
+                )
+                row_2_d.append(float(np.mean(pd2 == digits[test_idx, k + 2])))
+                row_2_l.append(float(np.mean(pl2 == letters[test_idx, k + 2])))
+
+        per_hop_next_digit.append(row_n_d)
+        per_hop_next_letter.append(row_n_l)
+        per_hop_look2_digit.append(row_2_d)
+        per_hop_look2_letter.append(row_2_l)
+
+    return {
+        "num_loops": int(num_loops),
+        "depth": int(depth),
+        "num_prompts_train": int(n_train),
+        "num_prompts_test": int(n_test),
+        "interior_positions": interior_ks,
+        "final_positions": final_ks,
+        "loop_labels": [f"Loop {l + 1}" for l in range(num_loops)],
+        "pooled_digit": pooled_digit,
+        "pooled_letter": pooled_letter,
+        "per_hop_next_digit": per_hop_next_digit,
+        "per_hop_next_letter": per_hop_next_letter,
+        "per_hop_lookahead2_digit": per_hop_look2_digit,
+        "per_hop_lookahead2_letter": per_hop_look2_letter,
+        "chance_digit": float(1.0 / len(DIGIT_CLASSES)),
+        "chance_letter": float(1.0 / len(LETTER_CLASSES)),
+        "solver": solver,
+    }
+
+
+def _print_decode_probe_table(tag: str, res: Mapping[str, Any], label: str) -> None:
+    loops = list(res["loop_labels"])
+    cols = [
+        ("current_s_k", "Curr s_k"),
+        ("next_1hop", "+1 s_{k+1}"),
+        ("lookahead_2hop", "+2 s_{k+2}"),
+        ("final_s_d", f"Final s_{res['depth']}"),
+    ]
+    hdr = " | ".join(f"{title:>10}" for _, title in cols)
+    print(
+        f"\n[decode-probes] {tag} — {label} "
+        f"(prompts train/test={res['num_prompts_train']}/{res['num_prompts_test']}, "
+        f"digit chance={100.0 * float(res['chance_digit']):.1f}%, "
+        f"letter chance={100.0 * float(res['chance_letter']):.1f}%):",
+        flush=True,
+    )
+    print(f"  Digit%   | {hdr}", flush=True)
+    for l_idx, l_name in enumerate(loops):
+        vals = " | ".join(f"{100.0 * float(res['pooled_digit'][k][l_idx]):10.1f}" for k, _ in cols)
+        print(f"  {l_name:<8} | {vals}", flush=True)
+    print(f"  Letter%  | {hdr}", flush=True)
+    for l_idx, l_name in enumerate(loops):
+        vals = " | ".join(f"{100.0 * float(res['pooled_letter'][k][l_idx]):10.1f}" for k, _ in cols)
+        print(f"  {l_name:<8} | {vals}", flush=True)
+
+
+def fit_saved_decode_probes(
+    runs_root: str | Path = "runs",
+    probe_subdir: str = "final_eval/decode_probes",
+    *,
+    tags: Sequence[str] | None = None,
+    seed: int = 42,
+    test_size: float = 0.25,
+    fit_block2: bool = True,
+    resume: bool = False,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Fit decode-position Ridge LOOCV probes on Free CPU from saved 4D ``.npz`` files."""
+    probe_root = Path(runs_root) / probe_subdir
+    if not probe_root.exists():
+        return {"probe_root": probe_root, "summary_path": None, "results": {}}
+
+    if tags is None:
+        discovered_tags = sorted(
+            p.name[: -len("_decode_activations.npz")]
+            for p in probe_root.glob("*_decode_activations.npz")
+            if (probe_root / f"{p.name[: -len('_decode_activations.npz')]}_decode_meta.json").exists()
+        )
+    else:
+        discovered_tags = list(tags)
+
+    if not discovered_tags:
+        return {"probe_root": probe_root, "summary_path": None, "results": {}}
+
+    suite_results: dict[str, Any] = {}
+    depth_val: int | None = None
+    num_traces_val: int | None = None
+
+    for idx, tag in enumerate(discovered_tags):
+        res_path = probe_root / f"{tag}_decode_probe_results.json"
+        if resume and res_path.exists():
+            res = json.loads(res_path.read_text(encoding="utf-8"))
+            suite_results[tag] = res
+            depth_val = int(res.get("depth", depth_val or 0))
+            num_traces_val = int(res.get("num_prompts_train", 0)) + int(res.get("num_prompts_test", 0))
+            if verbose:
+                print(f"[decode-probes-cpu {idx + 1}/{len(discovered_tags)}] {tag}: loaded cached {res_path.name}", flush=True)
+                _print_decode_probe_table(tag, res, label=f"Block 3 (layer {res.get('core_exit_layer_idx', -1)})")
+            continue
+
+        t_start = time.perf_counter()
+        payload = load_decode_probe_activations(probe_root, tag)
+        depth_val = int(payload["depth"])
+        num_traces_val = int(payload["activations"].shape[0])
+        if verbose:
+            print(
+                f"[decode-probes-cpu {idx + 1}/{len(discovered_tags)}] {tag}: "
+                f"loaded shape={tuple(payload['activations'].shape)} — fitting Ridge LOOCV decode probes...",
+                flush=True,
+            )
+
+        res = train_decode_position_probes(
+            payload["activations"],
+            payload["intermediate_states"],
+            test_size=test_size,
+            seed=seed,
+        )
+        res["tag"] = tag
+        res["core_exit_layer_idx"] = int(payload.get("core_exit_layer_idx", -1))
+
+        if fit_block2 and payload.get("block2_activations") is not None:
+            b2_res = train_decode_position_probes(
+                payload["block2_activations"],
+                payload["intermediate_states"],
+                test_size=test_size,
+                seed=seed,
+            )
+            b2_res["core_mid_layer_idx"] = payload.get("core_mid_layer_idx")
+            res["block2"] = b2_res
+
+        atomic_write_json(res_path, res)
+        suite_results[tag] = res
+
+        if verbose:
+            dt = time.perf_counter() - t_start
+            print(f"[decode-probes-cpu {idx + 1}/{len(discovered_tags)}] {tag}: done in {dt:.2f}s", flush=True)
+            _print_decode_probe_table(tag, res, label=f"Block 3 (layer {res['core_exit_layer_idx']})")
+            if "block2" in res:
+                b2_idx = res["block2"].get("core_mid_layer_idx")
+                _print_decode_probe_table(tag, res["block2"], label=f"Block 2 (layer {b2_idx})")
+
+    summary_path = probe_root / "decode_probe_summary.json"
+    atomic_write_json(
+        summary_path,
+        {
+            "probe_root": str(probe_root),
+            "depth": int(depth_val) if depth_val is not None else -1,
+            "num_traces": int(num_traces_val) if num_traces_val is not None else 0,
+            "seed": int(seed),
+            "results": suite_results,
+        },
+    )
+    return {
+        "probe_root": probe_root,
+        "summary_path": summary_path,
+        "results": suite_results,
+    }
+
+
+def run_decode_probe_suite(
+    model: Any,
+    tokenizer: Any,
+    *,
+    generator_spec: Mapping[str, Any],
+    extract_specs: Sequence[Mapping[str, Any]],
+    runs_root: str | Path = "runs",
+    probe_subdir: str = "final_eval/decode_probes",
+    depth: int = 6,
+    num_samples: int = 160,
+    seed: int = 6000,
+    batch_size: int = 8,
+    max_new_tokens: int = 192,
+    reasoning_effort: str = "low",
+    extract_only: bool = True,
+    resume: bool = True,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Generate traces with ``generator_spec`` (e.g. R2) and extract teacher-forced decode states."""
+    probe_root = Path(runs_root) / probe_subdir
+    probe_root.mkdir(parents=True, exist_ok=True)
+    traces_path = probe_root / "traces.json"
+
+    active_model = model
+    if resume and traces_path.exists():
+        trace_bundle = json.loads(traces_path.read_text(encoding="utf-8"))
+        if verbose:
+            print(
+                f"[decode_probes] Loaded {len(trace_bundle['traces'])} cached aligned traces from {traces_path}",
+                flush=True,
+            )
+    else:
+        rows = generate_probe_dataset(depth=depth, num_samples=num_samples, seed=seed)
+        gen_tag = str(generator_spec["tag"])
+        gen_adapter = generator_spec.get("adapter_path")
+        gen_loops = int(generator_spec["num_loops"])
+        if verbose:
+            print(
+                f"[decode_probes] Generating {num_samples} d={depth} traces with {gen_tag} (L={gen_loops})...",
+                flush=True,
+            )
+        active_model = load_or_swap_lora_adapter(
+            active_model,
+            gen_adapter,
+            adapter_name="decode_gen",
+        )
+        trace_bundle = generate_decode_probe_traces(
+            active_model,
+            tokenizer,
+            rows,
+            num_loops=gen_loops,
+            batch_size=batch_size,
+            max_new_tokens=max_new_tokens,
+            reasoning_effort=reasoning_effort,
+            require_correct=True,
+            verbose=verbose,
+        )
+        trace_bundle["generator_tag"] = gen_tag
+        trace_bundle["seed"] = int(seed)
+        atomic_write_json(traces_path, trace_bundle)
+        if verbose:
+            print(
+                f"[decode_probes] Saved {trace_bundle['num_aligned']}/{trace_bundle['num_prompts']} "
+                f"aligned traces -> {traces_path}",
+                flush=True,
+            )
+
+    traces = trace_bundle["traces"]
+    if not traces:
+        raise RuntimeError(
+            f"Zero aligned decode traces found in {traces_path}; cannot extract decode activations."
+        )
+
+    extracted_tags: list[str] = []
+    for idx, spec in enumerate(extract_specs):
+        tag = str(spec["tag"])
+        adapter_path = spec.get("adapter_path")
+        num_loops = int(spec["num_loops"])
+        npz_path = probe_root / f"{tag}_decode_activations.npz"
+        meta_path = probe_root / f"{tag}_decode_meta.json"
+
+        if resume and npz_path.exists() and meta_path.exists():
+            if verbose:
+                print(
+                    f"[decode_extract {idx + 1}/{len(extract_specs)}] {tag}: cached -> {npz_path}",
+                    flush=True,
+                )
+            extracted_tags.append(tag)
+            continue
+
+        if verbose:
+            print(
+                f"[decode_extract {idx + 1}/{len(extract_specs)}] {tag}: teacher-forced extraction "
+                f"(L={num_loops}, traces={len(traces)}, adapter={adapter_path or '<base>'})",
+                flush=True,
+            )
+        active_model = load_or_swap_lora_adapter(
+            active_model,
+            adapter_path,
+            adapter_name=f"decode_ext_{idx}",
+        )
+        payload = extract_decode_position_residuals(
+            active_model,
+            tokenizer,
+            traces,
+            num_loops=num_loops,
+            batch_size=batch_size,
+        )
+        save_decode_probe_activations(probe_root, tag, payload)
+        extracted_tags.append(tag)
+
+    if extract_only:
+        return {
+            "model": active_model,
+            "probe_root": probe_root,
+            "traces_path": traces_path,
+            "extracted_tags": extracted_tags,
+            "summary_path": None,
+            "results": {},
+        }
+
+    fitted = fit_saved_decode_probes(
+        runs_root=runs_root,
+        probe_subdir=probe_subdir,
+        tags=extracted_tags,
+        fit_block2=True,
+        resume=False,
+        verbose=verbose,
+    )
+    return {
+        "model": active_model,
+        "probe_root": probe_root,
+        "traces_path": traces_path,
+        "extracted_tags": extracted_tags,
+        "summary_path": fitted["summary_path"],
+        "results": fitted["results"],
     }

@@ -287,3 +287,142 @@ def test_extract_only_and_fit_saved_probe_activations_cpu(tmp_path: Path) -> Non
     assert fitted["summary_path"] is not None and fitted["summary_path"].exists()
     assert set(fitted["results"].keys()) == {"base_L3", "R2_nhop_L3_squeezed"}
     assert "block2" in fitted["results"]["R2_nhop_L3_squeezed"]
+
+
+def test_locate_hop_pre_emission_positions_zero_leakage() -> None:
+    from src.probes import locate_hop_pre_emission_positions
+
+    # Subword-style tokenizer where nodes split across 2 tokens ("D", "2")
+    vocab = [
+        "Start ", "K", "7", ". hop1 ", "D", "2", ", 2 ", "O", "6",
+        ", 3 ", "U", "3", ". \\boxed{U3}",
+    ]
+
+    class _SubwordTok:
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "".join(vocab[i] for i in ids)
+
+    comp_ids = list(range(len(vocab)))
+    states = ["K7", "D2", "O6", "U3"]
+    prompt_len = 50
+    pos = locate_hop_pre_emission_positions(comp_ids, states, _SubwordTok(), prompt_len=prompt_len)
+    # "D" is at comp idx 4 -> pre-emission is 50 + 4 - 1 = 53 (token ". hop1 ")
+    # "O" is at comp idx 7 -> pre-emission is 50 + 7 - 1 = 56 (token ", 2 ")
+    # "U" is at comp idx 10 -> pre-emission is 50 + 10 - 1 = 59 (token ", 3 ")
+    assert pos == [53, 56, 59]
+
+
+def test_decode_position_probes_signal_vs_lookahead_and_suite(tmp_path: Path) -> None:
+    from src.probes import (
+        fit_saved_decode_probes,
+        load_decode_probe_activations,
+        run_decode_probe_suite,
+        train_decode_position_probes,
+    )
+
+    # 1) Synthetic signal test: strong +1 hop signal in Loop 3, zero +2 lookahead signal
+    rng = np.random.default_rng(7)
+    letters = list("ABCDEFGH")
+    digits = list("12345678")
+    n_prompts, num_loops, depth, hidden_dim = 80, 3, 4, 48
+    acts = rng.normal(0.0, 0.5, size=(n_prompts, num_loops, depth, hidden_dim)).astype(np.float32)
+    states_list: list[list[str]] = []
+    for i in range(n_prompts):
+        seq = [
+            f"{letters[int(rng.integers(0, len(letters)))]}{digits[int(rng.integers(0, len(digits)))]}"
+            for _ in range(depth + 1)
+        ]
+        states_list.append(seq)
+        for k in range(depth):
+            nxt = seq[k + 1]
+            # Inject strong +1 hop signal ONLY in Loop 3 (idx 2)
+            acts[i, 2, k, LETTER_TO_IDX[nxt[0]]] += 7.0
+            acts[i, 2, k, 26 + DIGIT_TO_IDX[nxt[1]]] += 7.0
+
+    res = train_decode_position_probes(acts, states_list, test_size=0.25, seed=42)
+    assert res["pooled_digit"]["next_1hop"][2] >= 0.90
+    assert res["pooled_letter"]["next_1hop"][2] >= 0.90
+    assert res["pooled_digit"]["next_1hop"][0] < 0.40
+    assert res["pooled_digit"]["lookahead_2hop"][2] < 0.40
+
+    # 2) End-to-end mock decode probe suite (generate -> extract -> CPU fit)
+    class _DecodeMockTok:
+        def __init__(self) -> None:
+            self.eos_token_id = 200006
+            self.pad_token_id = 199999
+            self.padding_side = "right"
+            self.chat_template = "{{ messages[0]['content'] }}"
+            self.id_to_str: dict[int, str] = {199999: "", 200006: ""}
+            self.str_to_id: dict[str, int] = {}
+
+        def _intern(self, tok: str) -> int:
+            if tok not in self.str_to_id:
+                tid = 10 + len(self.str_to_id)
+                self.str_to_id[tok] = tid
+                self.id_to_str[tid] = tok
+            return self.str_to_id[tok]
+
+        def apply_chat_template(
+            self, messages: list[dict[str, str]], *, tokenize: bool = False,
+            add_generation_prompt: bool = True, reasoning_effort: str = "low",
+        ) -> str:
+            return messages[0]["content"]
+
+        def __call__(self, texts: list[str], padding: bool = True, **kwargs: Any) -> dict[str, Any]:
+            encoded = [[self._intern(w + " ") for w in t.split()] for t in texts]
+            max_len = max(len(x) for x in encoded)
+            input_ids = [[self.pad_token_id] * (max_len - len(x)) + x for x in encoded]
+            mask = [[0] * (max_len - len(x)) + [1] * len(x) for x in encoded]
+            return {"input_ids": input_ids, "attention_mask": mask}
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "".join(self.id_to_str.get(int(i), "") for i in ids)
+
+    tok = _DecodeMockTok()
+    probe_rows = generate_probe_dataset(depth=4, num_samples=16, seed=6001)
+    row_by_prompt = {" ".join(r["prompt"].split()): r for r in probe_rows}
+
+    class _DecodeMockModel(_MockLoopedModel):
+        def generate(self, input_ids: Any, attention_mask: Any = None, **kwargs: Any) -> list[list[int]]:
+            outs: list[list[int]] = []
+            for p_ids in input_ids:
+                prompt_text = " ".join(tok.decode(p_ids).split())
+                matched = row_by_prompt[prompt_text]
+                st = matched["intermediate_states"]
+                comp_words = (
+                    ["Start", st[0]]
+                    + [tok_w for idx, s in enumerate(st[1:], 1) for tok_w in (f"hop{idx}", s)]
+                    + [f"\\boxed{{{st[-1]}}}"]
+                )
+                comp_ids = [tok._intern(w + " ") for w in comp_words] + [tok.eos_token_id]
+                outs.append(list(p_ids) + comp_ids)
+            return outs
+
+    model = _DecodeMockModel(num_passes=3, hidden_dim=16)
+    ext = run_decode_probe_suite(
+        model,
+        tok,
+        generator_spec={"tag": "R2_nhop_L3_squeezed", "adapter_path": None, "num_loops": 3},
+        extract_specs=[
+            {"tag": "R2_nhop_L3_squeezed", "adapter_path": None, "num_loops": 3},
+            {"tag": "base_L3", "adapter_path": None, "num_loops": 3},
+        ],
+        runs_root=tmp_path,
+        depth=4,
+        num_samples=16,
+        seed=6001,
+        batch_size=8,
+        extract_only=True,
+        resume=True,
+        verbose=False,
+    )
+    assert ext["traces_path"].exists()
+    assert ext["extracted_tags"] == ["R2_nhop_L3_squeezed", "base_L3"]
+    loaded = load_decode_probe_activations(ext["probe_root"], "R2_nhop_L3_squeezed")
+    assert loaded["activations"].shape == (16, 3, 4, 16)
+    assert loaded["block2_activations"].shape == (16, 3, 4, 16)
+
+    fitted = fit_saved_decode_probes(runs_root=tmp_path, fit_block2=True, resume=False, verbose=False)
+    assert fitted["summary_path"] is not None and fitted["summary_path"].exists()
+    assert set(fitted["results"].keys()) == {"R2_nhop_L3_squeezed", "base_L3"}
+    assert "block2" in fitted["results"]["R2_nhop_L3_squeezed"]
